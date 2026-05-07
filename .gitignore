@@ -1,0 +1,69 @@
+﻿# Dependencies
+node_modules/
+**/node_modules/
+
+# Build output
+bin/
+obj/
+dist/
+build/
+out/
+.next/
+target/
+coverage/
+playwright-report/
+test-results/
+TestResults/
+
+# Runtime state and local config
+wrsm.json
+wrsm_data/
+*.log
+logs/
+.env
+.env.*
+*.local
+*.config.local
+
+# Secrets and credentials
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.cer
+*credential*
+*secret*
+
+# AI/editor/local artifacts
+.ai/
+.tmp/
+.cursor/
+.claude/
+.windsurf/
+.codex/
+.agents/
+.aidesigner/
+.downloads/
+.deploy/
+.tools/
+.upstream/
+.worktrees/
+.cache/
+.cache*/
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Non-release docs/tests/screenshots
+AGENTS.md
+docs/
+tests/
+web/tests/
+web/playwright.config.ts
+web/src/*.test.ts

@@ -1,0 +1,7 @@
+{
+  "name": "WRSM",
+  "version": "0.1.0",
+  "author": "WRSM Contributors",
+  "description": "Windrose Server Manager command bridge for WindrosePlus",
+  "main": "init.lua"
+}
