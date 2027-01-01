@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using WRSM.Server.Audit;
 using WRSM.Server.Config;
 using WRSM.Server.Security;
 using WRSM.Server.WindrosePlus;
@@ -16,8 +14,7 @@ public static class AnnouncementEndpoints
             WrsmConfig config,
             SessionStore sessions,
             CsrfService csrf,
-            IWindrosePlusClient windrose,
-            AuditLog audit,
+            ServerAnnouncer announcer,
             CancellationToken ct) =>
         {
             if (!AuthGuards.TryRequireSession(http, config, sessions, csrf, out var token, out var session))
@@ -31,63 +28,19 @@ public static class AnnouncementEndpoints
                 return Results.StatusCode(StatusCodes.Status403Forbidden);
             }
 
-            var message = NormalizeMessage(request.Message);
-            if (string.IsNullOrWhiteSpace(message))
+            if (!ServerAnnouncer.TryNormalize(request.Message, out var message, out var error))
             {
-                return Results.BadRequest(new { error = "Announcement message is required." });
+                return Results.BadRequest(new { error });
             }
 
-            if (message.Length > 500)
+            var availability = await announcer.GetAvailabilityAsync(ct);
+            if (!availability.Available)
             {
-                return Results.BadRequest(new { error = "Announcement message must be 500 characters or fewer." });
+                return Results.Conflict(new { error = availability.Reason });
             }
 
-            var watch = Stopwatch.StartNew();
-            RconResult result;
-            try
-            {
-                result = await WindrosePlusTimeout.RunAsync(
-                    innerCt => windrose.SendRconAsync("wp.say", [message], innerCt),
-                    ct,
-                    WindrosePlusTimeout.CommandTimeout(config));
-            }
-            catch (Exception ex)
-            {
-                result = new RconResult(false, CreateFailureMessage(ex));
-            }
-            finally
-            {
-                watch.Stop();
-            }
-
-            await audit.AppendAsync(
-                new AuditEntry(
-                    DateTimeOffset.UtcNow,
-                    session.UserName,
-                    "announcements.send",
-                    "server",
-                    result.Success,
-                    result.Message,
-                    watch.ElapsedMilliseconds),
-                ct);
-
-            return Results.Ok(result);
+            return Results.Ok(await announcer.SayAsync(message, session.UserName, ct));
         });
-    }
-
-    private static string NormalizeMessage(string? message)
-    {
-        return (message ?? "")
-            .Replace('\r', ' ')
-            .Replace('\n', ' ')
-            .Trim();
-    }
-
-    private static string CreateFailureMessage(Exception exception)
-    {
-        return string.IsNullOrWhiteSpace(exception.Message)
-            ? $"RCON request failed: {exception.GetType().Name}"
-            : $"RCON request failed: {exception.Message}";
     }
 }
 

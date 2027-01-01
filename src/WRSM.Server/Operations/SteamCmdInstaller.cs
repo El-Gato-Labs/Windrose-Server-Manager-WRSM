@@ -34,6 +34,7 @@ public sealed class SteamCmdInstaller : ISteamCmdInstaller
         var configuredPath = _config.Operations.SteamCmdPath;
         if (!string.IsNullOrWhiteSpace(configuredPath) && File.Exists(configuredPath))
         {
+            SteamCmdLock.ThrowIfClosed(configuredPath);
             log($"SteamCMD ready at {configuredPath}.");
             return configuredPath;
         }
@@ -97,20 +98,41 @@ public sealed class SteamCmdArchiveDownloader : ISteamCmdArchiveDownloader
     private static readonly Uri SteamCmdWindowsArchive =
         new("https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip", UriKind.Absolute);
 
+    // The archive is a few megabytes. HttpClient's own timeout ends once the headers arrive, so a body that stalls
+    // would hold the server operation slot forever without this limit on the whole download.
+    internal static readonly TimeSpan DefaultDownloadTimeout = TimeSpan.FromMinutes(10);
+
     private readonly HttpClient _httpClient;
+    private readonly TimeSpan _downloadTimeout;
 
     public SteamCmdArchiveDownloader(HttpClient httpClient)
+        : this(httpClient, DefaultDownloadTimeout)
+    {
+    }
+
+    internal SteamCmdArchiveDownloader(HttpClient httpClient, TimeSpan downloadTimeout)
     {
         _httpClient = httpClient;
+        _downloadTimeout = downloadTimeout;
     }
 
     public async Task DownloadAsync(string destinationPath, CancellationToken cancellationToken = default)
     {
-        using var response = await _httpClient.GetAsync(SteamCmdWindowsArchive, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(_downloadTimeout);
+        try
+        {
+            using var response = await _httpClient.GetAsync(SteamCmdWindowsArchive, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            response.EnsureSuccessStatusCode();
 
-        await using var source = await response.Content.ReadAsStreamAsync(cancellationToken);
-        await using var destination = File.Create(destinationPath);
-        await source.CopyToAsync(destination, cancellationToken);
+            await using var source = await response.Content.ReadAsStreamAsync(deadline.Token);
+            await using var destination = File.Create(destinationPath);
+            await source.CopyToAsync(destination, deadline.Token);
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"The SteamCMD download did not finish within {WindowsServerProcessManager.FormatDuration(_downloadTimeout)}.");
+        }
     }
 }

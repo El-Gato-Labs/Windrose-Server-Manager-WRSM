@@ -94,7 +94,7 @@ public static class AuthEndpoints
         {
             if (!WRSM.Server.Api.AuthGuards.IsAuthEnabled(config))
             {
-                return Results.Ok(new SessionResponse("local", WRSM.Server.Api.AuthGuards.AuthDisabledToken));
+                return Results.Ok(new SessionResponse("local", csrf.AuthDisabledCsrfToken, AuthEnabled: false));
             }
 
             CleanupExpiredSessions(sessions, csrf);
@@ -110,7 +110,7 @@ public static class AuthEndpoints
                 return Results.Unauthorized();
             }
 
-            return Results.Ok(new SessionResponse(session.UserName, csrfToken));
+            return Results.Ok(new SessionResponse(session.UserName, csrfToken, AuthEnabled: true));
         });
     }
 
@@ -125,4 +125,4 @@ public static class AuthEndpoints
 
 public sealed record LoginRequest(string Password);
 public sealed record LoginResponse(string CsrfToken);
-public sealed record SessionResponse(string UserName, string CsrfToken);
+public sealed record SessionResponse(string UserName, string CsrfToken, bool AuthEnabled);

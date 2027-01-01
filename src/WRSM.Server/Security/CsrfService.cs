@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Text;
+using Microsoft.AspNetCore.WebUtilities;
 using WRSM.Server.Api;
 
 namespace WRSM.Server.Security;
@@ -7,6 +9,17 @@ namespace WRSM.Server.Security;
 public sealed class CsrfService
 {
     private readonly ConcurrentDictionary<string, string> _tokens = new();
+    private readonly byte[] _authDisabledCsrfTokenBytes;
+
+    public CsrfService()
+    {
+        // With authentication off there is no session to bind a token to, so a per-process secret is the
+        // only thing a cross-site page cannot guess. It is only handed out by GET /api/v1/session.
+        AuthDisabledCsrfToken = WebEncoders.Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        _authDisabledCsrfTokenBytes = Encoding.UTF8.GetBytes(AuthDisabledCsrfToken);
+    }
+
+    public string AuthDisabledCsrfToken { get; }
 
     public string CreateToken(string sessionToken)
     {
@@ -19,13 +32,15 @@ public sealed class CsrfService
     {
         if (sessionToken == AuthGuards.AuthDisabledToken)
         {
-            return csrfToken == AuthGuards.AuthDisabledToken;
+            return CryptographicOperations.FixedTimeEquals(
+                _authDisabledCsrfTokenBytes,
+                Encoding.UTF8.GetBytes(csrfToken));
         }
 
         return _tokens.TryGetValue(sessionToken, out var expected) &&
                CryptographicOperations.FixedTimeEquals(
-                   System.Text.Encoding.UTF8.GetBytes(expected),
-                   System.Text.Encoding.UTF8.GetBytes(csrfToken));
+                   Encoding.UTF8.GetBytes(expected),
+                   Encoding.UTF8.GetBytes(csrfToken));
     }
 
     public bool TryGetToken(string sessionToken, out string csrfToken)

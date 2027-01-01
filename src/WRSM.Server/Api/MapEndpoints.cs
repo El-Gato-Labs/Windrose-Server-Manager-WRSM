@@ -29,16 +29,21 @@ public static class MapEndpoints
                 return Results.Unauthorized();
             }
 
+            // Read once and shared by everything below, so one request sees one answer. While the plugin feed is fresh the
+            // map is served from files alone: WindrosePlus is not asked for metadata or live data. The one-off tile
+            // generation trigger still runs, behind the coordinator's throttle (once per window, 60 s before a failure is
+            // retried, never concurrently), so a new install gets its tiles.
+            var pluginFeed = dataFiles.ReadPluginFeed();
             await mapGeneration.EnsureSelectedServerMapAsync("wrsm", "map.read", ct);
 
             try
             {
-                var infoTask = ReadMapInfoAsync(windrose, dataFiles, config, ct);
-                var liveTask = ReadLiveMapAsync(windrose, dataFiles, companion, staticMapMarkers, config, ct);
+                var infoTask = ReadMapInfoAsync(windrose, dataFiles, config, pluginFeed, ct);
+                var liveTask = ReadLiveMapAsync(windrose, dataFiles, companion, staticMapMarkers, config, pluginFeed, ct);
                 await Task.WhenAll(infoTask, liveTask);
                 var info = await infoTask;
                 var live = await liveTask;
-                var layout = await ReadMapLayoutAsync(windrose, dataFiles, config, info.Info, ct);
+                var layout = ReadMapLayout(dataFiles, info.Info);
                 if (!info.Available && !live.Available && !layout.Available)
                 {
                     return WindrosePlusReadFailure.BadGateway();
@@ -48,7 +53,7 @@ public static class MapEndpoints
                 {
                     info = NormalizeMapInfo(info.Info),
                     layout = layout.Layout,
-                    live = live.Map
+                    live = LiveResponse(live)
                 });
             }
             catch (Exception ex) when (WindrosePlusReadFailure.IsDependencyFailure(ex))
@@ -133,7 +138,7 @@ public static class MapEndpoints
 
             if (dataFiles.ReadMapTile(z, x, y) is { } fileTile)
             {
-                return Results.File(fileTile.Bytes, fileTile.ContentType);
+                return TileImageResult(http, fileTile.Bytes);
             }
 
             try
@@ -141,7 +146,7 @@ public static class MapEndpoints
                 var tile = await windrose.GetMapTileAsync(z, x, y, ct);
                 return tile is null
                     ? Results.NotFound()
-                    : Results.File(tile.Bytes, tile.ContentType);
+                    : TileImageResult(http, tile.Bytes);
             }
             catch (Exception ex) when (WindrosePlusReadFailure.IsDependencyFailure(ex))
             {
@@ -150,9 +155,73 @@ public static class MapEndpoints
         });
     }
 
+    private const string InvalidTileMessage = "Map tile was not a valid image.";
+    private const string TileContentType = "image/png";
+
+    private static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    // The tile bytes come from WindrosePlus (or its data files), which WRSM does not control, so neither the
+    // upstream Content-Type nor the payload is trusted. Only a PNG is served, always with the fixed PNG
+    // content type, so a response can never be interpreted as HTML or script by the browser.
+    private static IResult TileImageResult(HttpContext http, byte[] bytes)
+    {
+        if (!IsPng(bytes))
+        {
+            return Results.Json(new { error = InvalidTileMessage }, statusCode: StatusCodes.Status502BadGateway);
+        }
+
+        http.Response.Headers["X-Content-Type-Options"] = "nosniff";
+        return Results.File(bytes, TileContentType);
+    }
+
+    // The 8-byte signature followed by the mandatory IHDR chunk header (length 13, type "IHDR").
+    private static bool IsPng(ReadOnlySpan<byte> bytes)
+    {
+        const int signatureLength = 8;
+        const int firstChunkHeaderLength = 8;
+        if (bytes.Length < signatureLength + firstChunkHeaderLength || !bytes[..signatureLength].SequenceEqual(PngSignature))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> ihdrChunkHeader = [0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52];
+        return bytes.Slice(signatureLength, firstChunkHeaderLength).SequenceEqual(ihdrChunkHeader);
+    }
+
     private sealed record MapInfoRead(WindroseMapInfo Info, bool Available);
 
-    private sealed record LiveMapRead(WindroseLiveMap Map, bool Available);
+    // Where the live data came from: "plugin" (the WRSM plugin's own feed, fresh), "companion", "files" (the relay's
+    // snapshot or WindrosePlus data files), "api" (WindrosePlus HTTP livemap or status) or "none". The map endpoint
+    // never sends RCON commands; wrsm.map and wrsm.layout belong to the relay service.
+    private sealed record LiveMapRead(
+        WindroseLiveMap Map,
+        bool Available,
+        string Source = LiveSource.None,
+        WrsmPluginFeed? Plugin = null);
+
+    private static class LiveSource
+    {
+        public const string Plugin = "plugin";
+        public const string Companion = "companion";
+        public const string Files = "files";
+        public const string Api = "api";
+        public const string None = "none";
+    }
+
+    private static object LiveResponse(LiveMapRead live)
+    {
+        return new
+        {
+            players = live.Map.Players,
+            mobs = live.Map.Mobs,
+            pointsOfInterest = live.Map.PointsOfInterest,
+            nodes = live.Map.Nodes,
+            timestamp = live.Map.Timestamp,
+            source = live.Source,
+            intervalSeconds = live.Plugin?.IntervalSeconds,
+            pluginVersion = live.Plugin?.PluginVersion
+        };
+    }
 
     private sealed record MapLayoutRead(WindroseMapLayout? Layout, bool Available);
 
@@ -162,11 +231,17 @@ public static class MapEndpoints
         IWindrosePlusClient windrose,
         IWindrosePlusDataFiles dataFiles,
         WrsmConfig config,
+        WrsmPluginFeed pluginFeed,
         CancellationToken ct)
     {
         if (dataFiles.ReadMapInfo() is { } fileInfo)
         {
             return new MapInfoRead(fileInfo, true);
+        }
+
+        if (pluginFeed.IsFresh)
+        {
+            return new MapInfoRead(new WindroseMapInfo(false, "Map tiles have not been generated yet.", null), false);
         }
 
         try
@@ -195,10 +270,14 @@ public static class MapEndpoints
             info.WorldMaxY.HasValue &&
             info.MaxZoom.HasValue;
 
+        // Unknown orientation: report the map as not ready with an error and echo the raw value so the client refuses to
+        // draw markers on tiles whose layout it cannot place them on.
+        var orientation = WindroseMapOrientation.Resolve(info.Orientation, out var orientationError) ?? info.Orientation;
+
         return new
         {
-            ready = info.Ready || hasTileMetadata,
-            error = info.Error,
+            ready = orientationError is null && (info.Ready || hasTileMetadata),
+            error = info.Error ?? orientationError,
             generation = info.Generation,
             worldMinX = info.WorldMinX,
             worldMaxX = info.WorldMaxX,
@@ -206,6 +285,7 @@ public static class MapEndpoints
             worldMaxY = info.WorldMaxY,
             tileSize = info.TileSize,
             maxZoom = info.MaxZoom,
+            orientation,
             islandBounds = info.IslandBounds is null
                 ? null
                 : new
@@ -218,12 +298,9 @@ public static class MapEndpoints
         };
     }
 
-    private static async Task<MapLayoutRead> ReadMapLayoutAsync(
-        IWindrosePlusClient windrose,
-        IWindrosePlusDataFiles dataFiles,
-        WrsmConfig config,
-        WindroseMapInfo info,
-        CancellationToken ct)
+    // Layouts come from files only. The relay (or the plugin itself) keeps wrsm_world_layout.json current; the endpoint
+    // never asks over RCON.
+    private static MapLayoutRead ReadMapLayout(IWindrosePlusDataFiles dataFiles, WindroseMapInfo info)
     {
         if (HasTileMetadata(info))
         {
@@ -239,12 +316,6 @@ public static class MapEndpoints
         if (dataFiles.ReadMapLayout() is { Landmasses.Count: > 0 } fileLayout)
         {
             return new MapLayoutRead(fileLayout, true);
-        }
-
-        var layout = await WindroseWrsmLayout.ReadAsync(windrose, ct, WindrosePlusTimeout.OptionalReadTimeout(config));
-        if (layout is { Landmasses.Count: > 0 })
-        {
-            return new MapLayoutRead(layout, true);
         }
 
         return new MapLayoutRead(null, false);
@@ -265,157 +336,97 @@ public static class MapEndpoints
         IWindroseCompanionLiveMapClient companion,
         IWindroseStaticMapMarkerImporter staticMapMarkers,
         WrsmConfig config,
+        WrsmPluginFeed pluginFeed,
         CancellationToken ct)
     {
         var staticPoints = FilterMapPoints(staticMapMarkers.ReadOrImport());
+
+        // A fresh plugin feed is authoritative, even when nobody is online: nothing else is asked.
+        if (pluginFeed is { IsFresh: true, LiveMap: { } pluginMap })
+        {
+            return WithStaticMarkers(NormalizeLiveMap(pluginMap), true, staticPoints, LiveSource.Plugin, pluginFeed);
+        }
+
+        WindroseLiveMap companionMap;
         try
         {
-            var companionMap = NormalizeLiveMap(await companion.GetLiveMapAsync(ct));
-            var fileMap = dataFiles.ReadLiveMap();
-            var hasCompanionMap = HasLiveMapEntities(companionMap);
-            var hasFileMap = HasLiveMapEntities(fileMap);
-            if (hasCompanionMap)
-            {
-                if (hasFileMap)
-                {
-                    return WithStaticMarkers(MergeLiveMaps(companionMap, NormalizeLiveMap(fileMap)), true, staticPoints);
-                }
-
-                return WithStaticMarkers(companionMap, true, staticPoints);
-            }
-
-            if (hasFileMap)
-            {
-                return WithStaticMarkers(NormalizeLiveMap(fileMap), true, staticPoints);
-            }
-
-            var localMapMetadataAvailable = dataFiles.ReadMapInfo() is not null;
-            var liveProbeTimeout = localMapMetadataAvailable
-                ? LocalMapLiveProbeTimeout
-                : WindrosePlusTimeout.ReadTimeout(config);
-            var commandProbeTimeout = localMapMetadataAvailable
-                ? LocalMapLiveProbeTimeout
-                : WindrosePlusTimeout.OptionalReadTimeout(config);
-            var normalizedTask = ReadOptionalLiveMapAsync(windrose, liveProbeTimeout, ct);
-            var wrsmMapTask = WindroseWrsmMap.ReadAsync(windrose, ct, commandProbeTimeout);
-            await Task.WhenAll(normalizedTask, wrsmMapTask);
-
-            var normalized = await normalizedTask;
-            var normalizedMap = normalized.Map;
-            var wrsmMap = await wrsmMapTask;
-            var hasRconMapData =
-                wrsmMap.Players.Count > 0 ||
-                wrsmMap.Mobs.Count > 0 ||
-                wrsmMap.Resources.Count > 0;
-            var hasLiveSignal = normalized.Available || hasRconMapData;
-            var players = wrsmMap.Players.Count > 0
-                ? wrsmMap.Players
-                : normalizedMap.Players;
-            var mobs = wrsmMap.Mobs.Count > 0
-                ? FilterMapPoints(wrsmMap.Mobs)
-                : normalizedMap.Mobs;
-            var pointsOfInterest = wrsmMap.Resources.Count > 0
-                ? FilterMapPoints(wrsmMap.Resources)
-                : normalizedMap.PointsOfInterest;
-            if (wrsmMap.Players.Count > 0 || wrsmMap.Mobs.Count > 0 || wrsmMap.Resources.Count > 0)
-            {
-                return WithStaticMarkers(
-                    new WindroseLiveMap(
-                        players,
-                        mobs,
-                        pointsOfInterest,
-                        normalizedMap.Timestamp),
-                    true,
-                    staticPoints);
-            }
-
-            var liveRconPlayers = FilterPlayers(await WindroseLivePlayers.ReadAsync(
-                windrose,
-                ct,
-                commandProbeTimeout));
-            if (liveRconPlayers.Count > 0)
-            {
-                if (WindroseLivePlayers.HasFriendlyNames(liveRconPlayers))
-                {
-                    return WithStaticMarkers(
-                        new WindroseLiveMap(
-                            liveRconPlayers,
-                            mobs,
-                            pointsOfInterest,
-                            normalizedMap.Timestamp),
-                        true,
-                        staticPoints);
-                }
-
-                var displayPlayers = normalizedMap.Players;
-                if (displayPlayers.Count == 0)
-                {
-                    var statusForMerge = await ReadOptionalStatusPlayersAsync(windrose, liveProbeTimeout, ct);
-                    if (statusForMerge.Available)
-                    {
-                        displayPlayers = statusForMerge.Players;
-                    }
-                }
-
-                return WithStaticMarkers(
-                    new WindroseLiveMap(
-                        WindroseLivePlayers.Merge(displayPlayers, liveRconPlayers),
-                        mobs,
-                        pointsOfInterest,
-                        normalizedMap.Timestamp),
-                    true,
-                    staticPoints);
-            }
-
-            if (normalizedMap.Players.Count > 0)
-            {
-                return WithStaticMarkers(normalized.Map, normalized.Available, staticPoints);
-            }
-
-            var statusPlayers = await ReadOptionalStatusPlayersAsync(windrose, liveProbeTimeout, ct);
-            if (statusPlayers.Available)
-            {
-                return WithStaticMarkers(
-                    new WindroseLiveMap(
-                        statusPlayers.Players,
-                        normalizedMap.Mobs,
-                        normalizedMap.PointsOfInterest,
-                        normalizedMap.Timestamp),
-                    true,
-                    staticPoints);
-            }
-
-            return WithStaticMarkers(normalized.Map, hasLiveSignal, staticPoints);
+            companionMap = NormalizeLiveMap(await companion.GetLiveMapAsync(ct));
         }
         catch (Exception ex) when (WindrosePlusReadFailure.IsDependencyFailure(ex))
         {
-            try
-            {
-                var status = await WindrosePlusTimeout.RunAsync(
-                    windrose.GetStatusAsync,
-                    ct,
-                    WindrosePlusTimeout.ReadTimeout(config));
-                return WithStaticMarkers(
-                    new WindroseLiveMap(
-                        FilterPlayers(status.Players),
-                        Array.Empty<WindroseMapPoint>(),
-                        Array.Empty<WindroseMapPoint>()),
-                    true,
-                    staticPoints);
-            }
-            catch (Exception statusEx) when (
-                staticPoints.Count > 0 &&
-                WindrosePlusReadFailure.IsDependencyFailure(statusEx))
-            {
-                return WithStaticMarkers(
-                    new WindroseLiveMap(
-                        Array.Empty<WindrosePlayer>(),
-                        Array.Empty<WindroseMapPoint>(),
-                        Array.Empty<WindroseMapPoint>()),
-                    true,
-                    staticPoints);
-            }
+            companionMap = NormalizeLiveMap(null);
         }
+
+        var fileMap = dataFiles.ReadLiveMap();
+        var hasCompanionMap = HasLiveMapEntities(companionMap);
+        var hasFileMap = HasLiveMapEntities(fileMap);
+        if (hasCompanionMap)
+        {
+            return WithStaticMarkers(
+                hasFileMap ? MergeLiveMaps(companionMap, NormalizeLiveMap(fileMap)) : companionMap,
+                true,
+                staticPoints,
+                LiveSource.Companion);
+        }
+
+        // The relay's snapshot is the answer to the last wrsm.map it sent, empty or not.
+        if (dataFiles.ReadFreshRelayLiveMap() is { } relayMap)
+        {
+            return WithStaticMarkers(NormalizeLiveMap(relayMap), true, staticPoints, LiveSource.Files);
+        }
+
+        if (hasFileMap)
+        {
+            return WithStaticMarkers(NormalizeLiveMap(fileMap), true, staticPoints, LiveSource.Files);
+        }
+
+        // Neither the plugin nor the relay has anything current. WindrosePlus is asked over HTTP, at most once per relay
+        // interval no matter how many clients are polling.
+        var localMapMetadataAvailable = dataFiles.ReadMapInfo() is not null;
+        var probeTimeout = localMapMetadataAvailable
+            ? LocalMapLiveProbeTimeout
+            : WindrosePlusTimeout.ReadTimeout(config);
+        var probeInterval = TimeSpan.FromMilliseconds(Math.Clamp(config.LiveMapRelay.IntervalMilliseconds, 250, 10_000));
+        var probe = await WindroseLiveProbeGate.For(windrose)
+            .GetAsync(probeInterval, () => ProbeWindrosePlusLiveAsync(windrose, probeTimeout))
+            .WaitAsync(ct);
+
+        if (probe.Map.Players.Count > 0)
+        {
+            return WithStaticMarkers(probe.Map, probe.MapAvailable, staticPoints, LiveSource.Api);
+        }
+
+        if (probe.StatusPlayers is { } statusPlayers)
+        {
+            return WithStaticMarkers(
+                new WindroseLiveMap(
+                    statusPlayers,
+                    probe.Map.Mobs,
+                    probe.Map.PointsOfInterest,
+                    probe.Map.Timestamp),
+                true,
+                staticPoints,
+                LiveSource.Api);
+        }
+
+        return WithStaticMarkers(
+            probe.Map,
+            probe.MapAvailable,
+            staticPoints,
+            probe.MapAvailable ? LiveSource.Api : LiveSource.None);
+    }
+
+    // Shared between concurrent requests, so it runs on its own timeouts and not on any one request's cancellation.
+    private static async Task<WindroseLiveProbe> ProbeWindrosePlusLiveAsync(IWindrosePlusClient windrose, TimeSpan timeout)
+    {
+        var live = await ReadOptionalLiveMapAsync(windrose, timeout, CancellationToken.None);
+        if (live.Map.Players.Count > 0)
+        {
+            return new WindroseLiveProbe(live.Map, live.Available, null);
+        }
+
+        var status = await ReadOptionalStatusPlayersAsync(windrose, timeout, CancellationToken.None);
+        return new WindroseLiveProbe(live.Map, live.Available, status.Available ? status.Players : null);
     }
 
     private static async Task<LiveMapRead> ReadOptionalLiveMapAsync(
@@ -477,11 +488,13 @@ public static class MapEndpoints
     private static LiveMapRead WithStaticMarkers(
         WindroseLiveMap map,
         bool available,
-        IReadOnlyList<WindroseMapPoint> staticPoints)
+        IReadOnlyList<WindroseMapPoint> staticPoints,
+        string source,
+        WrsmPluginFeed? plugin = null)
     {
         if (staticPoints.Count == 0)
         {
-            return new LiveMapRead(map, available);
+            return new LiveMapRead(map, available, source, plugin);
         }
 
         return new LiveMapRead(
@@ -493,7 +506,9 @@ public static class MapEndpoints
             {
                 Nodes = map.Nodes
             },
-            true);
+            true,
+            source,
+            plugin);
     }
 
     private static bool HasLiveMapEntities(WindroseLiveMap? live)

@@ -2,7 +2,19 @@ using System.Text.Json.Serialization;
 
 namespace WRSM.Server.WindrosePlus;
 
-public sealed record WindrosePlusHealth(string Status, string Version);
+// LastHeartbeat and Reason are only set for health read from WindrosePlus data files: Status is "stale" when the
+// last heartbeat is too old to trust, and Reason says why a status other than the file's own was reported.
+public sealed record WindrosePlusHealth(
+    string Status,
+    string Version,
+    DateTimeOffset? LastHeartbeat = null,
+    string? Reason = null)
+{
+    public const string StaleStatus = "stale";
+
+    [JsonIgnore]
+    public bool IsStale => string.Equals(Status, StaleStatus, StringComparison.OrdinalIgnoreCase);
+}
 public sealed record WindrosePlayer(string Name, bool Alive, double X, double Y, double Z, string? RconName = null, bool Online = true);
 public sealed record WindroseKnownPlayer(string Name, string? RconName = null, DateTimeOffset? LastSeenAt = null);
 public sealed record WindroseStatus(
@@ -35,7 +47,8 @@ public sealed record WindroseMapInfo(
     [property: JsonPropertyName("world_max_y")] double? WorldMaxY = null,
     [property: JsonPropertyName("tile_size")] int? TileSize = null,
     [property: JsonPropertyName("max_zoom")] int? MaxZoom = null,
-    [property: JsonPropertyName("island_bounds")] WindroseIslandBounds? IslandBounds = null);
+    [property: JsonPropertyName("island_bounds")] WindroseIslandBounds? IslandBounds = null,
+    [property: JsonPropertyName("orientation")] string? Orientation = null);
 public sealed record WindroseMapPoint(string Name, string Kind, double X, double Y, double Z);
 public sealed record WindroseMapLandmass(
     string Name,

@@ -1,8 +1,9 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace WRSM.Server.WindrosePlus;
 
-public static class WindroseLivePlayers
+public static partial class WindroseLivePlayers
 {
     public static async Task<IReadOnlyList<WindrosePlayer>> ReadAsync(
         IWindrosePlusClient windrose,
@@ -24,12 +25,13 @@ public static class WindroseLivePlayers
         var displayPlayers = await displayPlayersTask;
         var rconPlayers = await rconPlayersTask;
         var available = displayPlayers.Succeeded || rconPlayers.Succeeded;
-        if (displayPlayers.Players.Count > 0)
-        {
-            return new WindroseLivePlayerReadResult(Merge(displayPlayers.Players, rconPlayers.Players), available);
-        }
-
-        return new WindroseLivePlayerReadResult(rconPlayers.Players, available);
+        var players = displayPlayers.Players.Count > 0
+            ? Merge(displayPlayers.Players, rconPlayers.Players)
+            : rconPlayers.Players;
+        return new WindroseLivePlayerReadResult(
+            players,
+            available,
+            Math.Max(players.Count, rconPlayers.ReportedCount));
     }
 
     public static IReadOnlyList<WindrosePlayer> Merge(
@@ -169,7 +171,17 @@ public static class WindroseLivePlayers
         return players;
     }
 
-    private static async Task<(IReadOnlyList<WindrosePlayer> Players, bool Succeeded)> ReadCommandAsync(
+    // The "Online (N):" header of wp.players. A player who is still loading in is listed without a position and so has no
+    // entry in the parsed list, but is connected all the same.
+    private static int ReadReportedCount(string? message)
+    {
+        var match = OnlineHeaderPattern().Match(message ?? "");
+        return match.Success && int.TryParse(match.Groups["count"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var count)
+            ? count
+            : 0;
+    }
+
+    private static async Task<(IReadOnlyList<WindrosePlayer> Players, bool Succeeded, int ReportedCount)> ReadCommandAsync(
         IWindrosePlusClient windrose,
         string command,
         Func<string?, IReadOnlyList<WindrosePlayer>> parser,
@@ -186,15 +198,18 @@ public static class WindroseLivePlayers
                 : await windrose.SendRconAsync(command, cancellationToken);
             if (!result.Success)
             {
-                return (Array.Empty<WindrosePlayer>(), false);
+                return (Array.Empty<WindrosePlayer>(), false, 0);
             }
 
             var players = parser(result.Message);
-            return (players, players.Count > 0 || LooksLikePlayerListResponse(command, result.Message));
+            return (
+                players,
+                players.Count > 0 || LooksLikePlayerListResponse(command, result.Message),
+                ReadReportedCount(result.Message));
         }
         catch (Exception ex) when (IsReadFailure(ex))
         {
-            return (Array.Empty<WindrosePlayer>(), false);
+            return (Array.Empty<WindrosePlayer>(), false, 0);
         }
     }
 
@@ -239,9 +254,26 @@ public static class WindroseLivePlayers
             return false;
         }
 
-        player = new WindrosePlayer(name, true, x, y, z, name);
+        var label = ActorLabelPattern().Match(name);
+        player = label.Success
+            ? new WindrosePlayer(
+                label.Groups["display"].Success ? label.Groups["display"].Value.Trim() : label.Groups["actor"].Value,
+                true,
+                x,
+                y,
+                z,
+                label.Groups["actor"].Value)
+            : new WindrosePlayer(name, true, x, y, z, name);
         return true;
     }
+
+    // WindrosePlus labels a player "<actor id> (<display name>) [player:<session id>]", with the last two parts optional
+    // (older versions print the actor id alone). Commands match the actor id exactly, so it has to be taken out of the label.
+    [GeneratedRegex(@"^(?<actor>BP_\S+)(?:\s+\((?<display>.+)\))?(?:\s+\[player:\d+\])?$", RegexOptions.CultureInvariant)]
+    private static partial Regex ActorLabelPattern();
+
+    [GeneratedRegex(@"\bOnline \((?<count>\d{1,4})\)", RegexOptions.CultureInvariant)]
+    private static partial Regex OnlineHeaderPattern();
 
     private static bool TryParseWrsmLine(string line, out WindrosePlayer player)
     {
@@ -331,4 +363,8 @@ public static class WindroseLivePlayers
     }
 }
 
-public sealed record WindroseLivePlayerReadResult(IReadOnlyList<WindrosePlayer> Players, bool Available);
+// ReportedCount is how many players are connected, which can exceed Players while someone is still loading in.
+public sealed record WindroseLivePlayerReadResult(
+    IReadOnlyList<WindrosePlayer> Players,
+    bool Available,
+    int ReportedCount = 0);

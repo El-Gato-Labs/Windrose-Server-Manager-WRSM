@@ -138,8 +138,11 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
             return false;
         }
 
-        return worldDirectory is null ||
-            string.Equals(
+        // Without a folder the cache can only vouch for a world that is named by id. A blank id says nothing about which
+        // world the cache was built from, so it must not be served once the world can no longer be pinned down.
+        return worldDirectory is null
+            ? !string.IsNullOrWhiteSpace(worldIslandId)
+            : string.Equals(
                 NormalizePath(cache.WorldDirectory),
                 NormalizePath(worldDirectory),
                 StringComparison.OrdinalIgnoreCase);
@@ -198,84 +201,17 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
                 : null;
     }
 
+    // The live world folder under the shared locator rules: never a *_Backups copy or a stale legacy engine folder, and no
+    // guessing when the id is blank and several worlds exist. Null means the markers cannot be attributed to a world.
     private static string? ResolveWorldDirectory(string gameDirectory, string worldIslandId)
     {
-        var saveProfiles = Path.Combine(gameDirectory, "R5", "Saved", "SaveProfiles");
-        if (!Directory.Exists(saveProfiles))
-        {
-            return null;
-        }
-
         try
         {
-            var candidates = !string.IsNullOrWhiteSpace(worldIslandId)
-                ? Directory
-                    .EnumerateDirectories(saveProfiles, worldIslandId, SearchOption.AllDirectories)
-                    .Where(IsWorldDirectory)
-                    .ToArray()
-                : Directory
-                    .EnumerateFiles(saveProfiles, "WorldDescription.json", SearchOption.AllDirectories)
-                    .Select(Path.GetDirectoryName)
-                    .Where(path => !string.IsNullOrWhiteSpace(path))
-                    .Cast<string>()
-                    .Where(IsWorldDirectory)
-                    .ToArray();
-
-            return candidates
-                .OrderBy(IsBackupWorldDirectory)
-                .ThenByDescending(GetWorldDirectoryLastWriteUtc)
-                .FirstOrDefault();
+            return WindroseWorldLocator.LocateWorldDirectory(gameDirectory, worldIslandId).Path;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
-        }
-    }
-
-    private static bool IsWorldDirectory(string path)
-    {
-        return string.Equals(
-            Path.GetFileName(Path.GetDirectoryName(path)),
-            "Worlds",
-            StringComparison.OrdinalIgnoreCase) &&
-            HasWorldDataFiles(path);
-    }
-
-    private static bool HasWorldDataFiles(string path)
-    {
-        try
-        {
-            return File.Exists(Path.Combine(path, "WorldDescription.json")) ||
-                   Directory.EnumerateFiles(path, "*.sst", SearchOption.TopDirectoryOnly).Any();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    private static bool IsBackupWorldDirectory(string path)
-    {
-        return path
-            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            .Any(static part => part.Contains("backup", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static DateTime GetWorldDirectoryLastWriteUtc(string path)
-    {
-        try
-        {
-            return Directory
-                .EnumerateFiles(path)
-                .Where(file => string.Equals(Path.GetExtension(file), ".sst", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(Path.GetFileName(file), "WorldDescription.json", StringComparison.OrdinalIgnoreCase))
-                .Select(File.GetLastWriteTimeUtc)
-                .DefaultIfEmpty(Directory.GetLastWriteTimeUtc(path))
-                .Max();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return DateTime.MinValue;
         }
     }
 

@@ -115,6 +115,7 @@ if (-not $SkipBuild) {
         "-c", $Configuration,
         "-r", $Runtime,
         "--self-contained", "true",
+        "-p:InformationalVersion=$releaseVersion",
         "-o", $publishDir
     ) -WorkingDirectory $repoRoot
 }

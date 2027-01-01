@@ -51,6 +51,20 @@ export function formatDateTime(value: string | null | undefined, timeZoneId?: st
   }).format(date);
 }
 
+// The day a moment falls on in the given zone: a key that sorts and compares, and the words for it.
+export function formatDay(value: string | null | undefined, timeZoneId?: string | null): { key: string; label: string } {
+  const date = value ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) {
+    return { key: '', label: 'Unknown date' };
+  }
+
+  const timeZone = resolveDisplayTimeZone(timeZoneId);
+  return {
+    key: new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', timeZone }).format(date),
+    label: new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone }).format(date)
+  };
+}
+
 export function formatEmbeddedIsoDateTimes(value: string, timeZoneId?: string | null): string {
   return value.replace(
     /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})/g,

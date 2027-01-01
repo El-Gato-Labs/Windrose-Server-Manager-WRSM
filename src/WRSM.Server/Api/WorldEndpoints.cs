@@ -1,9 +1,11 @@
-using System.Globalization;
-using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using WRSM.Server.Audit;
+using WRSM.Server.Backups;
 using WRSM.Server.Config;
+using WRSM.Server.Operations;
 using WRSM.Server.Security;
 using WRSM.Server.WindrosePlus;
 
@@ -11,6 +13,17 @@ namespace WRSM.Server.Api;
 
 public static class WorldEndpoints
 {
+    // Stands in for the server join password in GET responses; saving it back keeps the password on disk.
+    public const string RedactedPasswordPlaceholder = "********";
+
+    private const string ServerDescriptionId = "server-description";
+    private const string WorldDescriptionId = "world-description";
+    internal const string ServerChangedMessage = "The selected server changed. Reload this page before saving.";
+    private const string FileChangedMessage = "The file changed since you opened it. Reload before saving.";
+    private const string NoGameDirectoryMessage = "No game directory is configured for the selected server.";
+    private const string WorldDescriptionUnavailableMessage = "WorldDescription.json is not available for the selected server.";
+    private const string UnknownConfigFileMessage = "Config file is not available for the selected server.";
+
     private static readonly IReadOnlyList<MultiplierMetadata> MultiplierKeys =
     [
         new("xp", true, false),
@@ -25,28 +38,6 @@ public static class WorldEndpoints
         new("points_per_level", true, true)
     ];
 
-    private static readonly IReadOnlyDictionary<string, IReadOnlyDictionary<string, decimal>> Presets =
-        new Dictionary<string, IReadOnlyDictionary<string, decimal>>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["balanced"] = new Dictionary<string, decimal>
-            {
-                ["xp"] = 1m,
-                ["loot"] = 1m,
-                ["harvest_yield"] = 1m
-            },
-            ["harvest"] = new Dictionary<string, decimal>
-            {
-                ["loot"] = 1.5m,
-                ["harvest_yield"] = 2m
-            },
-            ["event"] = new Dictionary<string, decimal>
-            {
-                ["xp"] = 2m,
-                ["loot"] = 2m,
-                ["harvest_yield"] = 2m
-            }
-        };
-
     public static void MapWorldEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapGet("/api/v1/world/settings", (
@@ -60,9 +51,10 @@ public static class WorldEndpoints
                 return Results.Unauthorized();
             }
 
-            if (ResolveConfigFile(config, "world-description") is not { } file)
+            var resolution = ResolveConfigFile(config.Operations.GameDirectory, WorldDescriptionId);
+            if (resolution.File is not { } file)
             {
-                return Results.Ok(WorldSettingsResponse.Empty(""));
+                return Results.Ok(WorldSettingsResponse.Unavailable(resolution.Error ?? WorldDescriptionUnavailableMessage));
             }
 
             return Results.Ok(ReadWorldSettings(file));
@@ -75,6 +67,10 @@ public static class WorldEndpoints
             SessionStore sessions,
             CsrfService csrf,
             AuditLog audit,
+            IServerProcessManager processes,
+            ServerOperationStore operations,
+            RestoreRecoveryService recovery,
+            ConfigFileBackupStore backups,
             CancellationToken ct) =>
         {
             var guard = RequireWrite(http, config, sessions, csrf, out var session);
@@ -83,31 +79,72 @@ public static class WorldEndpoints
                 return guard;
             }
 
-            if (ResolveConfigFile(config, "world-description") is not { } file)
+            // The slot comes first. Everything below resolves, checks, reads and writes under the lease, and the slot is
+            // what keeps the selected server from being switched halfway, so all of it works on one snapshot of that server.
+            using var lease = await ConfigWriteGuard.AcquireAsync(
+                processes,
+                operations,
+                recovery,
+                ConfigWriteGuard.StopBeforeConfigChangeMessage("world settings"),
+                session.UserName,
+                ct);
+            if (lease.Refusal is not null)
             {
-                return Results.NotFound(new { error = "WorldDescription.json is not available for the selected server." });
+                return lease.Refusal;
             }
 
-            JsonObject root;
-            try
+            var server = SelectedServer.Capture(config);
+            var resolution = ResolveConfigFile(server.GameDirectory, WorldDescriptionId);
+            if (resolution.File is not { } file)
             {
-                root = ReadConfigContent(file.Path) as JsonObject ?? new JsonObject();
-                var worldSettings = GetOrCreateWorldSettings(root);
-                if (ApplyWorldSettingUpdates(worldSettings, request) is { } error)
-                {
-                    return Results.BadRequest(new { error });
-                }
-
-                Directory.CreateDirectory(Path.GetDirectoryName(file.Path) ?? config.Operations.GameDirectory);
-                var temp = file.Path + ".wrsm.tmp";
-                await File.WriteAllTextAsync(temp, root.ToJsonString(JsonWriteOptions), ct);
-                File.Move(temp, file.Path, overwrite: true);
+                var unavailable = resolution.Error ?? WorldDescriptionUnavailableMessage;
+                lease.Fail(unavailable);
+                return Results.NotFound(new { error = unavailable });
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+
+            if (!MatchesExpectedPath(request.ExpectedPath, file.Path))
             {
-                return Results.Json(
-                    new { error = "World settings could not be saved." },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                lease.Fail(ServerChangedMessage);
+                return Results.Conflict(new { error = ServerChangedMessage });
+            }
+
+            var existing = ReadConfigObject(file.Path, file.Name);
+            if (!existing.Exists)
+            {
+                return Results.NotFound(new { error = WorldDescriptionUnavailableMessage });
+            }
+
+            if (VersionMismatch(request.ExpectedVersion, existing.Version))
+            {
+                return Results.Conflict(new { error = FileChangedMessage });
+            }
+
+            if (existing.Content is not { } root)
+            {
+                return Results.Conflict(new { error = "WorldDescription.json could not be read; fix or restore it before saving." });
+            }
+
+            if (GetWorldSettings(root) is not { } worldSettings)
+            {
+                return Results.Conflict(new { error = "WorldDescription.json has no WorldSettings section; nothing was changed." });
+            }
+
+            if (ApplyWorldSettingUpdates(worldSettings, request) is { } error)
+            {
+                return Results.BadRequest(new { error });
+            }
+
+            var saveFailure = await SaveConfigFileAsync(
+                backups,
+                server.ServerId,
+                file,
+                root,
+                "World settings could not be saved.",
+                ct);
+            if (saveFailure is not null)
+            {
+                lease.Fail("World settings could not be saved.");
+                return saveFailure;
             }
 
             await audit.AppendAsync(
@@ -135,7 +172,7 @@ public static class WorldEndpoints
                 return Results.Unauthorized();
             }
 
-            return Results.Ok(new WorldConfigResponse(ReadConfigFiles(config)));
+            return Results.Ok(ReadConfigFiles(config));
         });
 
         app.MapPut("/api/v1/world/config/{id}", async (
@@ -146,6 +183,10 @@ public static class WorldEndpoints
             SessionStore sessions,
             CsrfService csrf,
             AuditLog audit,
+            IServerProcessManager processes,
+            ServerOperationStore operations,
+            RestoreRecoveryService recovery,
+            ConfigFileBackupStore backups,
             CancellationToken ct) =>
         {
             var guard = RequireWrite(http, config, sessions, csrf, out var session);
@@ -154,10 +195,9 @@ public static class WorldEndpoints
                 return guard;
             }
 
-            var file = ResolveConfigFile(config, id);
-            if (file is null)
+            if (id is not (ServerDescriptionId or WorldDescriptionId))
             {
-                return Results.NotFound(new { error = "Config file is not available for the selected server." });
+                return Results.NotFound(new { error = UnknownConfigFileMessage });
             }
 
             if (request.Content.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
@@ -180,23 +220,80 @@ public static class WorldEndpoints
                 return Results.BadRequest(new { error = "Config content is not valid JSON." });
             }
 
-            if (content is not JsonObject)
+            if (content is not JsonObject contentObject)
             {
                 return Results.BadRequest(new { error = "Config content must be a JSON object." });
             }
 
-            try
+            // The slot comes first. Everything below resolves, checks, reads and writes under the lease, and the slot is
+            // what keeps the selected server from being switched halfway, so all of it works on one snapshot of that server.
+            using var lease = await ConfigWriteGuard.AcquireAsync(
+                processes,
+                operations,
+                recovery,
+                ConfigWriteGuard.StopBeforeConfigChangeMessage(
+                    id == ServerDescriptionId ? "the server configuration" : "the world configuration"),
+                session.UserName,
+                ct);
+            if (lease.Refusal is not null)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(file.Path) ?? config.Operations.GameDirectory);
-                var temp = file.Path + ".wrsm.tmp";
-                await File.WriteAllTextAsync(temp, content.ToJsonString(JsonWriteOptions), ct);
-                File.Move(temp, file.Path, overwrite: true);
+                return lease.Refusal;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+
+            var server = SelectedServer.Capture(config);
+            var resolution = ResolveConfigFile(server.GameDirectory, id);
+            if (resolution.File is not { } file)
             {
-                return Results.Json(
-                    new { error = "Config file could not be saved." },
-                    statusCode: StatusCodes.Status503ServiceUnavailable);
+                var unavailable = resolution.Error ?? UnknownConfigFileMessage;
+                lease.Fail(unavailable);
+                return Results.NotFound(new { error = unavailable });
+            }
+
+            if (!MatchesExpectedPath(request.ExpectedPath, file.Path))
+            {
+                lease.Fail(ServerChangedMessage);
+                return Results.Conflict(new { error = ServerChangedMessage });
+            }
+
+            // The editor only ever shows a file that exists; creating one from a client document would write a
+            // file the game never produced.
+            var existing = ReadConfigObject(file.Path, file.Name);
+            if (!existing.Exists)
+            {
+                return Results.NotFound(new
+                {
+                    error = $"{file.Name} does not exist yet. Start the server once so the game creates it."
+                });
+            }
+
+            if (VersionMismatch(request.ExpectedVersion, existing.Version))
+            {
+                return Results.Conflict(new { error = FileChangedMessage });
+            }
+
+            if (file.Id == ServerDescriptionId &&
+                !request.Force &&
+                CheckWorldIslandId(server.GameDirectory, existing.Content, contentObject) is { } worldIdFailure)
+            {
+                return worldIdFailure;
+            }
+
+            if (file.Id == ServerDescriptionId && RestoreRedactedPassword(contentObject, existing) is { } passwordFailure)
+            {
+                return passwordFailure;
+            }
+
+            var saveFailure = await SaveConfigFileAsync(
+                backups,
+                server.ServerId,
+                file,
+                contentObject,
+                "Config file could not be saved.",
+                ct);
+            if (saveFailure is not null)
+            {
+                lease.Fail("Config file could not be saved.");
+                return saveFailure;
             }
 
             await audit.AppendAsync(
@@ -227,7 +324,7 @@ public static class WorldEndpoints
                 return Results.Unauthorized();
             }
 
-            if (dataFiles.ReadHealth() is not null)
+            if (dataFiles.ReadHealth() is { IsStale: false })
             {
                 return Results.Ok(new WindrosePakStatus(true, false, false, false, null));
             }
@@ -350,41 +447,62 @@ public static class WorldEndpoints
         WriteIndented = true
     };
 
-    private static IReadOnlyList<WorldConfigFile> ReadConfigFiles(WrsmConfig config)
+    private static WorldConfigResponse ReadConfigFiles(WrsmConfig config)
     {
-        var files = new List<ResolvedWorldConfigFile>
+        var files = new List<ResolvedWorldConfigFile>();
+        var gameDirectory = config.Operations.GameDirectory;
+        var serverDescription = ResolveConfigFile(gameDirectory, ServerDescriptionId);
+        if (serverDescription.File is not { } serverFile)
         {
-            new(
-                "server-description",
-                "ServerDescription.json",
-                Path.Combine(config.Operations.GameDirectory, "R5", "ServerDescription.json"))
-        };
-
-        if (ResolveConfigFile(config, "world-description") is { } worldDescription)
-        {
-            files.Add(worldDescription);
+            return new WorldConfigResponse([], serverDescription.Error);
         }
 
-        return files.Select(ReadConfigFile).ToArray();
+        files.Add(serverFile);
+
+        var worldDescription = ResolveConfigFile(gameDirectory, WorldDescriptionId);
+        if (worldDescription.File is { } worldFile)
+        {
+            files.Add(worldFile);
+        }
+
+        return new WorldConfigResponse(
+            files.Select(ReadConfigFile).ToArray(),
+            worldDescription.File is null ? worldDescription.Error : null);
     }
 
     private static WorldConfigFile ReadConfigFile(ResolvedWorldConfigFile file)
     {
-        return new WorldConfigFile(
-            file.Id,
-            file.Name,
-            file.Path,
-            File.Exists(file.Path),
-            ReadConfigContent(file.Path));
+        var read = ReadConfigObject(file.Path, file.Name);
+        if (read.Error is not null)
+        {
+            return new WorldConfigFile(file.Id, file.Name, file.Path, true, false, read.Error, null, read.Version);
+        }
+
+        var content = read.Content ?? new JsonObject();
+        if (file.Id == ServerDescriptionId)
+        {
+            RedactPassword(content);
+        }
+
+        return new WorldConfigFile(file.Id, file.Name, file.Path, read.Exists, true, null, content, read.Version);
     }
 
     private static WorldSettingsResponse ReadWorldSettings(ResolvedWorldConfigFile file)
     {
-        var content = ReadConfigContent(file.Path) as JsonObject ?? new JsonObject();
-        var worldSettings = GetWorldSettings(content);
-        if (!File.Exists(file.Path) || worldSettings is null)
+        var read = ReadConfigObject(file.Path, file.Name);
+        if (read.Error is not null)
+        {
+            return WorldSettingsResponse.Unreadable(file.Path, read.Error, read.Version);
+        }
+
+        if (read.Content is null)
         {
             return WorldSettingsResponse.Empty(file.Path);
+        }
+
+        if (GetWorldSettings(read.Content) is not { } worldSettings)
+        {
+            return WorldSettingsResponse.Empty(file.Path, $"{file.Name} has no WorldSettings section.", read.Version);
         }
 
         return new WorldSettingsResponse(
@@ -392,7 +510,10 @@ public static class WorldEndpoints
             true,
             ReadBoolParameters(worldSettings),
             ReadFloatParameters(worldSettings),
-            ReadTagParameters(worldSettings));
+            ReadTagParameters(worldSettings),
+            true,
+            null,
+            read.Version);
     }
 
     private static JsonObject? GetWorldSettings(JsonObject root)
@@ -403,26 +524,6 @@ public static class WorldEndpoints
         return description.TryGetPropertyValue("WorldSettings", out var settings) && settings is JsonObject settingsObject
             ? settingsObject
             : null;
-    }
-
-    private static JsonObject GetOrCreateWorldSettings(JsonObject root)
-    {
-        var description = root.TryGetPropertyValue("WorldDescription", out var wrapped) && wrapped is JsonObject wrappedObject
-            ? wrappedObject
-            : root;
-        return GetOrCreateObject(description, "WorldSettings");
-    }
-
-    private static JsonObject GetOrCreateObject(JsonObject parent, string propertyName)
-    {
-        if (parent.TryGetPropertyValue(propertyName, out var node) && node is JsonObject existing)
-        {
-            return existing;
-        }
-
-        var created = new JsonObject();
-        parent[propertyName] = created;
-        return created;
     }
 
     private static IReadOnlyList<WorldBoolParameter> ReadBoolParameters(JsonObject worldSettings)
@@ -668,88 +769,219 @@ public static class WorldEndpoints
         return string.IsNullOrWhiteSpace(selected) ? Array.Empty<string>() : new[] { selected };
     }
 
-    private static JsonNode ReadConfigContent(string path)
+    // Reads the file once: the version is the lowercase hex SHA-256 of exactly the bytes the content was parsed from.
+    private static ConfigFileRead ReadConfigObject(string path, string name)
     {
         if (!File.Exists(path))
         {
-            return new JsonObject();
+            return new ConfigFileRead(null, false, null, null);
         }
 
+        byte[] bytes;
         try
         {
-            return JsonNode.Parse(File.ReadAllText(path)) ?? new JsonObject();
+            bytes = File.ReadAllBytes(path);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return new JsonObject();
+            return new ConfigFileRead(null, true, $"{name} could not be read.", null);
+        }
+
+        var version = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        try
+        {
+            using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return JsonNode.Parse(reader.ReadToEnd()) is JsonObject root
+                ? new ConfigFileRead(root, true, null, version)
+                : new ConfigFileRead(null, true, $"{name} does not contain a JSON object.", version);
+        }
+        catch (JsonException)
+        {
+            return new ConfigFileRead(null, true, $"{name} is not valid JSON.", version);
         }
     }
 
-    private static ResolvedWorldConfigFile? ResolveConfigFile(WrsmConfig config, string id)
+    // A client that sends the version it loaded is refused when the file has changed since. No version means no check.
+    private static bool VersionMismatch(string? expectedVersion, string? actualVersion)
     {
-        return id switch
-        {
-            "server-description" => new ResolvedWorldConfigFile(
-                "server-description",
-                "ServerDescription.json",
-                Path.Combine(config.Operations.GameDirectory, "R5", "ServerDescription.json")),
-            "world-description" => FindWorldDescriptionPath(config) is { } path
-                ? new ResolvedWorldConfigFile("world-description", "WorldDescription.json", path)
-                : null,
-            _ => null
-        };
+        return expectedVersion is not null && !string.Equals(expectedVersion, actualVersion, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? FindWorldDescriptionPath(WrsmConfig config)
+    // Saving a ServerDescription.json whose WorldIslandId names no world in this install makes the game generate a new
+    // world on its next start, so it is refused unless the request is forced. Returns the response to send, or null.
+    private static IResult? CheckWorldIslandId(string gameDirectory, JsonObject? current, JsonObject submitted)
     {
-        var saveProfiles = Path.Combine(config.Operations.GameDirectory, "R5", "Saved", "SaveProfiles");
-        if (!Directory.Exists(saveProfiles))
+        var before = ReadWorldIslandId(current);
+        var after = ReadWorldIslandId(submitted);
+        if (string.Equals(before, after, StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
 
-        var worldIslandId = ReadWorldIslandId(config);
-        var files = Directory
-            .EnumerateFiles(saveProfiles, "WorldDescription.json", SearchOption.AllDirectories)
-            .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        if (!string.IsNullOrWhiteSpace(worldIslandId))
+        if (after.Length > 0)
         {
-            var match = files.FirstOrDefault(path =>
-                string.Equals(Path.GetFileName(Path.GetDirectoryName(path)), worldIslandId, StringComparison.OrdinalIgnoreCase));
-            if (match is not null)
+            try
             {
-                return match;
+                if (WindroseWorldLocator.LocateWorldDirectory(gameDirectory, after).Path is not null)
+                {
+                    return null;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return Results.Json(
+                    new { error = "The world save data could not be read to check the WorldIslandId; nothing was changed. Resend with force to save anyway." },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
             }
         }
 
-        return files.FirstOrDefault();
+        return Results.Conflict(new
+        {
+            error = $"WorldIslandId {(after.Length == 0 ? "(empty)" : after)} does not match any world in this install. " +
+                "Saving it would make the game create a new world. Resend with force to save anyway."
+        });
     }
 
-    private static string ReadWorldIslandId(WrsmConfig config)
+    private static string ReadWorldIslandId(JsonObject? serverDescription)
     {
-        var path = Path.Combine(config.Operations.GameDirectory, "R5", "ServerDescription.json");
-        if (!File.Exists(path))
+        return serverDescription?["ServerDescription_Persistent"] is JsonObject persistent &&
+            persistent["WorldIslandId"] is JsonValue value &&
+            value.TryGetValue<string>(out var text)
+                ? text.Trim()
+                : "";
+    }
+
+    // Resolves against the install the caller names, never the live configuration, so a caller that fixed its target
+    // earlier (a write under the operation slot) is not moved to another install by a server switch.
+    private static ConfigFileResolution ResolveConfigFile(string gameDirectory, string id)
+    {
+        switch (id)
         {
-            return "";
+            case ServerDescriptionId:
+                return string.IsNullOrWhiteSpace(gameDirectory)
+                    ? ConfigFileResolution.Unavailable(NoGameDirectoryMessage)
+                    : ConfigFileResolution.Resolved(new ResolvedWorldConfigFile(
+                        ServerDescriptionId,
+                        "ServerDescription.json",
+                        Path.Combine(gameDirectory, "R5", "ServerDescription.json")));
+            case WorldDescriptionId:
+                var lookup = WindroseWorldLocator.Locate(gameDirectory, WindroseWorldLocator.ReadWorldIslandId(gameDirectory));
+                return lookup.Path is { } path
+                    ? ConfigFileResolution.Resolved(new ResolvedWorldConfigFile(
+                        WorldDescriptionId,
+                        WindroseWorldLocator.WorldDescriptionFileName,
+                        path))
+                    : ConfigFileResolution.Unavailable(lookup.Error ?? WorldDescriptionUnavailableMessage);
+            default:
+                return ConfigFileResolution.Unavailable(null);
+        }
+    }
+
+    // The client sends back the path it loaded; a different path means the active server (or world) changed since.
+    private static bool MatchesExpectedPath(string? expectedPath, string actualPath)
+    {
+        if (expectedPath is null)
+        {
+            return true;
         }
 
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllText(path));
-            var root = document.RootElement;
-            return root.ValueKind == JsonValueKind.Object &&
-                root.TryGetProperty("ServerDescription_Persistent", out var persistent) &&
-                persistent.ValueKind == JsonValueKind.Object &&
-                persistent.TryGetProperty("WorldIslandId", out var worldIslandId) &&
-                worldIslandId.ValueKind == JsonValueKind.String
-                    ? worldIslandId.GetString() ?? ""
-                    : "";
+            return string.Equals(
+                Path.GetFullPath(expectedPath),
+                Path.GetFullPath(actualPath),
+                StringComparison.OrdinalIgnoreCase);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
         {
-            return "";
+            return false;
+        }
+    }
+
+    private static void RedactPassword(JsonObject serverDescription)
+    {
+        if (serverDescription["ServerDescription_Persistent"] is JsonObject persistent &&
+            IsPasswordSet(persistent["Password"]))
+        {
+            persistent["Password"] = RedactedPasswordPlaceholder;
+        }
+    }
+
+    private static bool IsPasswordSet(JsonNode? password)
+    {
+        return password is not null &&
+            !(password is JsonValue value && value.TryGetValue<string>(out var text) && text.Length == 0);
+    }
+
+    // The client received the placeholder instead of the password; keep the password that is on disk.
+    private static IResult? RestoreRedactedPassword(JsonObject submitted, ConfigFileRead existing)
+    {
+        if (submitted["ServerDescription_Persistent"] is not JsonObject persistent ||
+            persistent["Password"] is not JsonValue submittedPassword ||
+            !submittedPassword.TryGetValue<string>(out var text) ||
+            !string.Equals(text, RedactedPasswordPlaceholder, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (existing.Content?["ServerDescription_Persistent"] is JsonObject current &&
+            current["Password"] is { } currentPassword &&
+            IsPasswordSet(currentPassword))
+        {
+            persistent["Password"] = currentPassword.DeepClone();
+            return null;
+        }
+
+        return Results.Conflict(new
+        {
+            error = "The server password is hidden and the current password could not be read. Reload this page and enter the password again before saving."
+        });
+    }
+
+    // Backs the current file up, then replaces it atomically. Returns the failure response, or null on success.
+    private static async Task<IResult?> SaveConfigFileAsync(
+        ConfigFileBackupStore backups,
+        string serverId,
+        ResolvedWorldConfigFile file,
+        JsonNode content,
+        string saveFailureMessage,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await backups.BackupAsync(serverId, file.Path, cancellationToken);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return Results.Json(
+                new { error = $"Could not back up {file.Name} before saving; nothing was changed." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
+        var temp = file.Path + ".wrsm.tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temp, content.ToJsonString(JsonWriteOptions), cancellationToken);
+            File.Move(temp, file.Path, overwrite: true);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            TryDeleteTemp(temp);
+            return Results.Json(
+                new { error = saveFailureMessage },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    private static void TryDeleteTemp(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
@@ -766,119 +998,6 @@ public static class WorldEndpoints
             }),
             values
         };
-    }
-
-    private static bool TryValidateMultiplierValues(
-        IReadOnlyDictionary<string, decimal>? values,
-        out string error)
-    {
-        error = "";
-        if (values is null || values.Count == 0)
-        {
-            error = "At least one multiplier value is required.";
-            return false;
-        }
-
-        foreach (var (key, value) in values)
-        {
-            var metadata = MultiplierKeys.FirstOrDefault(candidate =>
-                string.Equals(candidate.Key, key, StringComparison.OrdinalIgnoreCase));
-            if (metadata is null || metadata.Disabled)
-            {
-                error = $"Unsupported multiplier key: {key}.";
-                return false;
-            }
-
-            if (value < 0 || value > 20)
-            {
-                error = $"Multiplier {key} must be between 0 and 20.";
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static async Task<RconResult> ApplyAuditedMultipliersAsync(
-        IWindrosePlusClient windrose,
-        AuditLog audit,
-        string admin,
-        string action,
-        string target,
-        IReadOnlyDictionary<string, decimal> values,
-        CancellationToken ct)
-    {
-        var watch = Stopwatch.StartNew();
-        RconResult result;
-        try
-        {
-            result = await ApplyMultipliersAsync(windrose, values, ct);
-        }
-        catch (Exception ex)
-        {
-            result = new RconResult(false, CreateFailureMessage(ex));
-        }
-        finally
-        {
-            watch.Stop();
-        }
-
-        await audit.AppendAsync(
-            new AuditEntry(
-                DateTimeOffset.UtcNow,
-                admin,
-                action,
-                target,
-                result.Success,
-                result.Message,
-                watch.ElapsedMilliseconds),
-            ct);
-
-        return result;
-    }
-
-    private static async Task<RconResult> ApplyMultipliersAsync(
-        IWindrosePlusClient windrose,
-        IReadOnlyDictionary<string, decimal> values,
-        CancellationToken ct)
-    {
-        foreach (var (key, value) in values.OrderBy(pair => GetMultiplierOrder(pair.Key)))
-        {
-            var result = await windrose.SendRconAsync(
-                "wp.multiplier " + key.ToLowerInvariant() + " " + value.ToString("0.###", CultureInfo.InvariantCulture),
-                ct);
-            if (!result.Success)
-            {
-                return result;
-            }
-        }
-
-        return await windrose.SendRconAsync("wp.reload", ct);
-    }
-
-    private static int GetMultiplierOrder(string key)
-    {
-        for (var index = 0; index < MultiplierKeys.Count; index++)
-        {
-            if (string.Equals(MultiplierKeys[index].Key, key, StringComparison.OrdinalIgnoreCase))
-            {
-                return index;
-            }
-        }
-
-        return int.MaxValue;
-    }
-
-    private static string CreateMultiplierTarget(IReadOnlyDictionary<string, decimal> values)
-    {
-        return string.Join(",", values.Keys.OrderBy(GetMultiplierOrder).Select(key => key.ToLowerInvariant()));
-    }
-
-    private static string CreateFailureMessage(Exception exception)
-    {
-        return string.IsNullOrWhiteSpace(exception.Message)
-            ? $"RCON request failed: {exception.GetType().Name}"
-            : $"RCON request failed: {exception.Message}";
     }
 }
 
@@ -903,27 +1022,78 @@ public sealed record MultiplierUpdateRequest(IReadOnlyDictionary<string, decimal
 
 internal sealed record MultiplierMetadata(string Key, bool RebuildRequired, bool Disabled);
 
-public sealed record WorldConfigResponse(IReadOnlyList<WorldConfigFile> Files);
+// WorldDescriptionError explains why the world file is missing from Files (no matching or ambiguous world).
+public sealed record WorldConfigResponse(IReadOnlyList<WorldConfigFile> Files, string? WorldDescriptionError);
 
-public sealed record WorldConfigFile(string Id, string Name, string Path, bool Exists, JsonNode Content);
+// Content is null when the file exists but could not be read (Readable false, Error says why).
+// Version is the lowercase hex SHA-256 of the file bytes (null when the file does not exist); a save sends it back as ExpectedVersion.
+public sealed record WorldConfigFile(
+    string Id,
+    string Name,
+    string Path,
+    bool Exists,
+    bool Readable,
+    string? Error,
+    JsonNode? Content,
+    string? Version = null);
 
-public sealed record WorldConfigUpdateRequest(JsonElement Content);
+// ExpectedPath is the path the client loaded; a different resolved path means the selected server changed.
+// ExpectedVersion is the Version the client loaded; a changed file is refused. Force saves a ServerDescription.json whose
+// WorldIslandId matches no world in the install.
+public sealed record WorldConfigUpdateRequest(
+    JsonElement Content,
+    string? ExpectedPath = null,
+    string? ExpectedVersion = null,
+    bool Force = false);
 
 public sealed record WorldSettingsResponse(
     string Path,
     bool Exists,
     IReadOnlyList<WorldBoolParameter> BoolParameters,
     IReadOnlyList<WorldFloatParameter> FloatParameters,
-    IReadOnlyList<WorldTagParameter> TagParameters)
+    IReadOnlyList<WorldTagParameter> TagParameters,
+    bool Readable,
+    string? Error,
+    string? Version = null)
 {
-    public static WorldSettingsResponse Empty(string path)
+    public static WorldSettingsResponse Empty(string path, string? error = null, string? version = null)
     {
         return new WorldSettingsResponse(
             path,
             false,
             Array.Empty<WorldBoolParameter>(),
             Array.Empty<WorldFloatParameter>(),
-            Array.Empty<WorldTagParameter>());
+            Array.Empty<WorldTagParameter>(),
+            true,
+            error,
+            version);
+    }
+
+    // No world file could be resolved for the selected server.
+    public static WorldSettingsResponse Unavailable(string error)
+    {
+        return new WorldSettingsResponse(
+            "",
+            false,
+            Array.Empty<WorldBoolParameter>(),
+            Array.Empty<WorldFloatParameter>(),
+            Array.Empty<WorldTagParameter>(),
+            false,
+            error);
+    }
+
+    // The world file exists but is not valid JSON or could not be opened.
+    public static WorldSettingsResponse Unreadable(string path, string error, string? version = null)
+    {
+        return new WorldSettingsResponse(
+            path,
+            true,
+            Array.Empty<WorldBoolParameter>(),
+            Array.Empty<WorldFloatParameter>(),
+            Array.Empty<WorldTagParameter>(),
+            false,
+            error,
+            version);
     }
 }
 
@@ -936,7 +1106,29 @@ public sealed record WorldTagParameter(string Key, string TagName, string Label,
 public sealed record WorldSettingsUpdateRequest(
     IReadOnlyDictionary<string, bool>? BoolParameters,
     IReadOnlyDictionary<string, double>? FloatParameters,
-    IReadOnlyDictionary<string, string>? TagParameters);
+    IReadOnlyDictionary<string, string>? TagParameters,
+    string? ExpectedPath = null,
+    string? ExpectedVersion = null);
 
 internal sealed record ResolvedWorldConfigFile(string Id, string Name, string Path);
+
+// The server a write works on, read once while the operation slot is held. The configuration is mutable (a server can be
+// switched), so a write that re-read it between resolving the file, checking it and backing it up could mix two installs.
+internal readonly record struct SelectedServer(string ServerId, string GameDirectory)
+{
+    public static SelectedServer Capture(WrsmConfig config)
+    {
+        return new SelectedServer(config.ActiveServerId, config.Operations.GameDirectory);
+    }
+}
+
+internal sealed record ConfigFileResolution(ResolvedWorldConfigFile? File, string? Error)
+{
+    public static ConfigFileResolution Resolved(ResolvedWorldConfigFile file) => new(file, null);
+
+    public static ConfigFileResolution Unavailable(string? error) => new(null, error);
+}
+
+// Content is null when the file is missing or unreadable; Error is set only when it exists but cannot be used.
+internal sealed record ConfigFileRead(JsonObject? Content, bool Exists, string? Error, string? Version);
 

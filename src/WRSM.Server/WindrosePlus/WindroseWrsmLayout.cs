@@ -4,6 +4,9 @@ namespace WRSM.Server.WindrosePlus;
 
 public static class WindroseWrsmLayout
 {
+    // Layouts WRSM obtained by asking the plugin over RCON; "wrsm-plugin" is reserved for files the plugin writes itself.
+    public const string RconSourceName = "wrsm-rcon";
+
     public static async Task<WindroseMapLayout?> ReadAsync(
         IWindrosePlusClient windrose,
         CancellationToken cancellationToken,
@@ -67,12 +70,12 @@ public static class WindroseWrsmLayout
             landmasses.Add(new WindroseMapLandmass(name, kind, x, y, width, height, rotation));
         }
 
-        return new WindroseMapLayout("wrsm-plugin", DateTimeOffset.UtcNow, landmasses);
+        return new WindroseMapLayout(RconSourceName, DateTimeOffset.UtcNow, landmasses);
     }
 
     private static WindroseMapLayout Empty()
     {
-        return new WindroseMapLayout("wrsm-plugin", DateTimeOffset.UtcNow, Array.Empty<WindroseMapLandmass>());
+        return new WindroseMapLayout(RconSourceName, DateTimeOffset.UtcNow, Array.Empty<WindroseMapLandmass>());
     }
 
     private static bool TryParseDouble(string value, out double result)

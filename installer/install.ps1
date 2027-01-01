@@ -102,13 +102,30 @@ function Test-WrsmPortAvailable {
     }
 }
 
+# The dashboard launcher the WindrosePlus installer generates, or "" when there is none yet. WRSM looks again later.
+function Find-WindrosePlusLauncher {
+    param([string]$GameDirectory)
+
+    foreach ($relativePath in @(
+        "windrose_plus\start_dashboard.bat",
+        "windrose_plus\server\start_windrose_plus.bat",
+        "WindrosePlus\start_windrose_plus.bat")) {
+        $candidate = Join-Path $GameDirectory $relativePath
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+
+    return ""
+}
+
 function New-WrsmOperationsConfigDefaults {
     param([string]$GameDirectory)
 
     return [ordered]@{
         gameDirectory = $GameDirectory
         gameLauncher = (Join-Path $GameDirectory "R5\Binaries\Win64\WindroseServer-Win64-Shipping.exe")
-        windrosePlusLauncher = (Join-Path $GameDirectory "windrose_plus\server\start_windrose_plus.bat")
+        windrosePlusLauncher = (Find-WindrosePlusLauncher -GameDirectory $GameDirectory)
         steamCmdPath = Find-SteamCmdPath
         steamAppId = "4129620"
         gameProcessNames = @("WindroseServer", "WindroseServer-Win64-Shipping")
@@ -370,13 +387,6 @@ if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
             $existingConfig | Add-Member -MemberType NoteProperty -Name "auth" -Value ([pscustomobject]@{})
         }
         Add-MissingConfigProperty -Target $existingConfig.auth -Name "enabled" -Value $false
-        $existingConfig.auth.enabled = $false
-        if ($existingConfig.auth.PSObject.Properties.Name -contains "firstRunPassword") {
-            $existingConfig.auth.firstRunPassword = $null
-        }
-        if ($existingConfig.auth.PSObject.Properties.Name -contains "passwordHash") {
-            $existingConfig.auth.passwordHash = ""
-        }
         Ensure-WrsmOperationsConfig -Config $existingConfig -OperationsDefaults $operationsDefaults
 
         if ($windrosePlusRconPassword) {

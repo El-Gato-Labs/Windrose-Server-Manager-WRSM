@@ -15,7 +15,8 @@ public interface IWindroseMapGenerationCoordinator
 public sealed class WindroseMapGenerationCoordinator : IWindroseMapGenerationCoordinator
 {
     private static readonly TimeSpan RetryWindow = TimeSpan.FromMinutes(2);
-    private static readonly TimeSpan FailureRetryWindow = TimeSpan.FromSeconds(15);
+    // A failed attempt is not retried sooner than this, so a dashboard that cannot start map generation is never polled.
+    private static readonly TimeSpan FailureRetryWindow = TimeSpan.FromSeconds(60);
 
     private readonly object _gate = new();
     private readonly Dictionary<string, MapGenerationAttempt> _attempts = new(StringComparer.OrdinalIgnoreCase);

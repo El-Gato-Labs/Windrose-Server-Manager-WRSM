@@ -1,7 +1,14 @@
 import { getMap, type MapLandmass, type MapPoint, type MapState, type Player } from '../api';
-import { formatCoordinates } from '../coordinates';
+import {
+  formatCoordinates,
+  parseMapOrientation,
+  worldBoundsToScreen,
+  worldToScreen,
+  type MapOrientation
+} from '../coordinates';
 import { append, el, emptyState, errorState, type ViewContext, workspace } from '../dom';
 import { resolveResource } from '../mapResourceCatalog';
+import { createSlotList, type Slot } from '../patch';
 
 const MAP_REFRESH_MS = 5000;
 const LOCAL_ICON_ROOT = '/wrsm/icons/windrose';
@@ -323,6 +330,18 @@ function isUsablePoint(point: LayerPoint, map?: MapState): boolean {
     (Math.abs(point.x) >= 100 || Math.abs(point.y) >= 100);
 }
 
+/**
+ * The orientation the tiles were generated in. Unsupported values are rejected before anything is drawn (see
+ * renderMapData), so the legacy fallback here only keeps the bounds helpers total.
+ */
+function mapOrientation(map: MapState): MapOrientation {
+  return parseMapOrientation(map.info.orientation) ?? 'legacy';
+}
+
+/**
+ * All bounds and point projection below work in image space: X is the image's horizontal axis and Y its vertical axis.
+ * For legacy tiles that equals the world axes; for north-up tiles it is world Y across and -world X down.
+ */
 function readWorldBounds(map: MapState): MapBounds | null {
   const { worldMinX, worldMaxX, worldMinY, worldMaxY } = map.info;
   return typeof worldMinX === 'number' &&
@@ -331,12 +350,12 @@ function readWorldBounds(map: MapState): MapBounds | null {
     typeof worldMaxY === 'number' &&
     worldMaxX > worldMinX &&
     worldMaxY > worldMinY
-    ? {
+    ? worldBoundsToScreen(mapOrientation(map), {
         minX: worldMinX,
         maxX: worldMaxX,
         minY: worldMinY,
         maxY: worldMaxY
-      }
+      })
     : null;
 }
 
@@ -348,22 +367,45 @@ function readIslandBounds(map: MapState): MapBounds | null {
     typeof bounds.maxY === 'number' &&
     bounds.maxX > bounds.minX &&
     bounds.maxY > bounds.minY
-    ? {
+    ? worldBoundsToScreen(mapOrientation(map), {
         minX: bounds.minX,
         maxX: bounds.maxX,
         minY: bounds.minY,
         maxY: bounds.maxY
-      }
+      })
     : null;
 }
 
-function readLayoutBounds(map: MapState): MapBounds | null {
-  const landmasses = Array.isArray(map.layout?.landmasses) ? map.layout.landmasses : [];
-  const bounds = landmasses.reduce<MapBounds | null>((current, landmass) => {
-    if (!isUsableLandmass(landmass)) {
-      return current;
-    }
+/**
+ * Landmass fallback shapes arrive in world space. Converting them to image space moves the centre with the same
+ * transform as every other point and swaps the box extents when the axes are exchanged; rotation is about the shape's
+ * own centre and is unchanged by the quarter turn.
+ */
+function toScreenLandmass(orientation: MapOrientation, landmass: MapLandmass): MapLandmass {
+  if (orientation !== 'north-up') {
+    return landmass;
+  }
 
+  const center = worldToScreen(orientation, landmass.x, landmass.y);
+  return {
+    ...landmass,
+    x: center.u,
+    y: center.v,
+    width: landmass.height,
+    height: landmass.width
+  };
+}
+
+function readScreenLandmasses(map: MapState): MapLandmass[] {
+  const orientation = mapOrientation(map);
+  return (Array.isArray(map.layout?.landmasses) ? map.layout.landmasses : [])
+    .filter(isUsableLandmass)
+    .map((landmass) => toScreenLandmass(orientation, landmass));
+}
+
+function readLayoutBounds(map: MapState): MapBounds | null {
+  const landmasses = readScreenLandmasses(map);
+  const bounds = landmasses.reduce<MapBounds | null>((current, landmass) => {
     const next = {
       minX: landmass.x - landmass.width / 2,
       maxX: landmass.x + landmass.width / 2,
@@ -664,9 +706,7 @@ function positionTileLayer(layer: HTMLElement, map: MapState, viewBounds: MapBou
 }
 
 function renderLayoutLayer(map: MapState, viewBounds: MapBounds | null): HTMLElement | null {
-  const landmasses = Array.isArray(map.layout?.landmasses)
-    ? map.layout.landmasses.filter(isUsableLandmass)
-    : [];
+  const landmasses = readScreenLandmasses(map);
   if (landmasses.length === 0 || !viewBounds) {
     return null;
   }
@@ -706,7 +746,7 @@ function renderMapControls(
   append(
     controls,
     control('Zoom in', '+', (state) => zoomViewStateAtCenter(map, state, state.zoom * 1.5)),
-    control('Zoom out', '-', (state) => zoomViewStateAtCenter(map, state, state.zoom / 1.5))
+    control('Zoom out', '−', (state) => zoomViewStateAtCenter(map, state, state.zoom / 1.5))
   );
   return controls;
 }
@@ -795,19 +835,39 @@ function renderFilterIcon(entity: EntityFilter, className: string): HTMLElement 
 
 type MapFilterChangeScope = 'panel' | 'markers';
 
-function renderMapFilterPanel(
-  points: LayerPoint[],
-  filters: MapFilterState,
-  onChange: (scope: MapFilterChangeScope) => void
-): HTMLElement {
-  const entities = summarizeEntities(points);
-  for (const entity of entities) {
-    if (typeof filters.entities[entity.key] !== 'boolean') {
-      filters.entities[entity.key] = filters.layers[entity.kind] !== false;
-    }
-  }
-  const query = normalizeEntityText(filters.search);
+type MapFilterPanel = {
+  element: HTMLElement;
+  // Brings the panel in line with the points on the map now, keeping every control that still applies (and its focus).
+  update: (points: LayerPoint[]) => void;
+};
+
+type EntityRow = {
+  element: HTMLLabelElement;
+  checkbox: HTMLInputElement;
+  count: HTMLElement;
+};
+
+type GroupView = {
+  element: HTMLElement;
+  // The entities of this kind now; the handlers read them when they run, not when the group was built.
+  entities: EntityFilter[];
+  layerCheckbox: HTMLInputElement;
+  counts: HTMLElement;
+  expand: HTMLButtonElement;
+  list: HTMLElement;
+  listSlots: ReturnType<typeof createSlotList>;
+  rows: Map<string, EntityRow>;
+};
+
+// Built once per map surface and then patched: a poll that brings a new creature, or a click on a checkbox, updates the
+// rows that changed and leaves every other control (the one with keyboard focus, the search text) where it is.
+function createMapFilterPanel(filters: MapFilterState, onChange: (scope: MapFilterChangeScope) => void): MapFilterPanel {
+  let entities: EntityFilter[] = [];
+  let latestPoints: LayerPoint[] = [];
   const panel = el('aside', { className: 'map-filter-panel', attrs: { 'aria-label': 'Map filters' } });
+  const panelSlots = createSlotList(panel);
+  const groups = new Map<LayerKind, GroupView>();
+
   const search = el('input', {
     attrs: {
       type: 'search',
@@ -849,47 +909,34 @@ function renderMapFilterPanel(
     }
     onChange('panel');
   });
+  const searchBar = el('div', { className: 'map-filter-search' }, search, selectAll, clearAll);
 
-  append(panel, el('div', { className: 'map-filter-search' }, search, selectAll, clearAll));
-
-  for (const kind of LAYER_ORDER) {
-    const groupEntities = entities.filter((entity) => entity.kind === kind);
-    if (groupEntities.length === 0) {
-      continue;
-    }
-
-    const filteredEntities = query.length > 0
-      ? groupEntities.filter((entity) => normalizeEntityText(entity.label).includes(query))
-      : groupEntities;
-    const counts = groupFilterCounts(points, filters, kind);
-    const enabledEntities = groupEntities.filter((entity) => isEntityEnabled(filters, entity.key)).length;
-    const allEntitiesEnabled = enabledEntities === groupEntities.length;
-    const someEntitiesEnabled = enabledEntities > 0;
-    const group = el('section', { className: 'map-filter-group' });
+  function buildGroup(kind: LayerKind): GroupView {
+    const element = el('section', { className: 'map-filter-group' });
     const layerCheckbox = el('input', {
-      attrs: {
-        type: 'checkbox',
-        'aria-label': `Toggle ${layerLabel(kind)}`
-      }
+      attrs: { type: 'checkbox', 'aria-label': `Toggle ${layerLabel(kind)}` }
     }) as HTMLInputElement;
-    layerCheckbox.checked = allEntitiesEnabled;
-    layerCheckbox.indeterminate = someEntitiesEnabled && !allEntitiesEnabled;
+    const counts = el('small');
+    const expand = el('button', { className: 'map-filter-expand', attrs: { type: 'button' } });
+    const list = el('div', { className: 'map-filter-entities' });
+    const view: GroupView = {
+      element,
+      entities: [],
+      layerCheckbox,
+      counts,
+      expand,
+      list,
+      listSlots: createSlotList(list),
+      rows: new Map()
+    };
+
     layerCheckbox.addEventListener('change', () => {
       const next = layerCheckbox.checked;
       filters.layers[kind] = next;
-      for (const entity of groupEntities) {
+      for (const entity of view.entities) {
         filters.entities[entity.key] = next;
       }
       onChange('panel');
-    });
-
-    const expand = el('button', {
-      className: 'map-filter-expand',
-      text: filters.expanded[kind] ? '-' : '+',
-      attrs: {
-        type: 'button',
-        'aria-label': `${filters.expanded[kind] ? 'Collapse' : 'Expand'} ${layerLabel(kind)}`
-      }
     });
     expand.addEventListener('click', () => {
       filters.expanded[kind] = !filters.expanded[kind];
@@ -897,49 +944,132 @@ function renderMapFilterPanel(
     });
 
     append(
-      group,
+      element,
       el('div', { className: 'map-filter-group-row' },
         layerCheckbox,
         el('span', { className: `map-filter-type-icon map-filter-type-icon--${kind}`, attrs: { 'aria-hidden': 'true' } }),
         el('strong', { text: layerLabel(kind) }),
-        el('small', { text: `${counts.visible}/${counts.total}` }),
+        counts,
         expand
       )
     );
-
-    if (filters.expanded[kind]) {
-      const list = el('div', { className: 'map-filter-entities' });
-      for (const entity of filteredEntities) {
-        const entityCheckbox = el('input', {
-          attrs: {
-            type: 'checkbox',
-            'aria-label': `Toggle ${entity.label}`
-          }
-        }) as HTMLInputElement;
-        entityCheckbox.checked = isEntityEnabled(filters, entity.key);
-        entityCheckbox.addEventListener('change', () => {
-          filters.entities[entity.key] = entityCheckbox.checked;
-          syncLayerFromEntityFilters(filters, kind, groupEntities);
-          onChange('panel');
-        });
-        append(
-          list,
-          el('label', { className: 'map-filter-entity' },
-            entityCheckbox,
-            renderFilterIcon(entity, 'map-filter-entity-icon'),
-            el('span', { text: entity.label }),
-            entity.count > 1 ? el('small', { text: String(entity.count) }) : null
-          )
-        );
-      }
-
-      append(group, list);
-    }
-
-    append(panel, group);
+    return view;
   }
 
-  return panel;
+  function buildRow(kind: LayerKind, view: GroupView, entity: EntityFilter): Node {
+    const checkbox = el('input', {
+      attrs: { type: 'checkbox', 'aria-label': `Toggle ${entity.label}` }
+    }) as HTMLInputElement;
+    checkbox.addEventListener('change', () => {
+      filters.entities[entity.key] = checkbox.checked;
+      syncLayerFromEntityFilters(filters, kind, view.entities);
+      onChange('panel');
+    });
+    const count = el('small');
+    const element = el('label', { className: 'map-filter-entity' },
+      checkbox,
+      renderFilterIcon(entity, 'map-filter-entity-icon'),
+      el('span', { text: entity.label }),
+      count
+    );
+    view.rows.set(entity.key, { element, checkbox, count });
+    return element;
+  }
+
+  function updateGroup(kind: LayerKind, view: GroupView, groupEntities: EntityFilter[], query: string): void {
+    view.entities = groupEntities;
+    const counts = groupFilterCounts(latestPoints, filters, kind);
+    const enabledEntities = groupEntities.filter((entity) => isEntityEnabled(filters, entity.key)).length;
+    const allEntitiesEnabled = enabledEntities === groupEntities.length;
+    view.layerCheckbox.checked = allEntitiesEnabled;
+    view.layerCheckbox.indeterminate = enabledEntities > 0 && !allEntitiesEnabled;
+    setText(view.counts, `${counts.visible}/${counts.total}`);
+    const expanded = filters.expanded[kind];
+    setText(view.expand, expanded ? '−' : '+');
+    view.expand.setAttribute('aria-label', `${expanded ? 'Collapse' : 'Expand'} ${layerLabel(kind)}`);
+
+    if (!expanded) {
+      view.list.remove();
+      return;
+    }
+
+    const filteredEntities = query.length > 0
+      ? groupEntities.filter((entity) => normalizeEntityText(entity.label).includes(query))
+      : groupEntities;
+    const shown = new Set(filteredEntities.map((entity) => entity.key));
+    for (const key of Array.from(view.rows.keys())) {
+      if (!shown.has(key)) {
+        view.rows.delete(key);
+      }
+    }
+
+    view.listSlots.sync(filteredEntities.map((entity): Slot => ({
+      key: entity.key,
+      signature: `${entity.label}|${entity.iconUrl ?? ''}`,
+      build: () => buildRow(kind, view, entity)
+    })));
+    for (const entity of filteredEntities) {
+      const row = view.rows.get(entity.key);
+      if (row) {
+        row.checkbox.checked = isEntityEnabled(filters, entity.key);
+        setText(row.count, entity.count > 1 ? String(entity.count) : '');
+        row.count.hidden = entity.count <= 1;
+      }
+    }
+
+    if (view.list.parentElement !== view.element) {
+      view.element.append(view.list);
+    }
+  }
+
+  return {
+    element: panel,
+    update: (points) => {
+      latestPoints = points;
+      entities = summarizeEntities(points);
+      for (const entity of entities) {
+        if (typeof filters.entities[entity.key] !== 'boolean') {
+          filters.entities[entity.key] = filters.layers[entity.kind] !== false;
+        }
+      }
+
+      const query = normalizeEntityText(filters.search);
+      const slots: Slot[] = [{ key: 'search', signature: '', build: () => searchBar }];
+      const present: Array<{ kind: LayerKind; groupEntities: EntityFilter[] }> = [];
+      for (const kind of LAYER_ORDER) {
+        const groupEntities = entities.filter((entity) => entity.kind === kind);
+        if (groupEntities.length === 0) {
+          groups.delete(kind);
+          continue;
+        }
+
+        present.push({ kind, groupEntities });
+        slots.push({
+          key: kind,
+          signature: '',
+          build: () => {
+            const view = groups.get(kind) ?? buildGroup(kind);
+            groups.set(kind, view);
+            return view.element;
+          }
+        });
+      }
+
+      panelSlots.sync(slots);
+      for (const { kind, groupEntities } of present) {
+        const view = groups.get(kind);
+        if (view) {
+          updateGroup(kind, view, groupEntities, query);
+        }
+      }
+    }
+  };
+}
+
+function setText(target: HTMLElement, text: string): void {
+  if (target.textContent !== text) {
+    target.textContent = text;
+  }
 }
 
 function renderMapSurface(
@@ -962,7 +1092,6 @@ function renderMapSurface(
   if (viewBounds) {
     surface.style.aspectRatio = `${viewBounds.maxX - viewBounds.minX} / ${viewBounds.maxY - viewBounds.minY}`;
   }
-  const presentKinds = new Set(points.map((point) => point.kind));
   const filterToggle = el('button', {
     className: 'map-filter-toggle',
     attrs: {
@@ -971,6 +1100,10 @@ function renderMapSurface(
       'aria-expanded': 'false'
     }
   });
+  const filterPanel = createMapFilterPanel(filters, (scope) => handleFilterPanelChange(scope));
+  const state: SurfaceState = { markers: new Map(), rovingKey: null, points, map, viewState, panel: filterPanel };
+  surfaceStates.set(surface, state);
+  filterPanel.update(points);
 
   function updateFilterToggleState(): void {
     filterToggle.classList.toggle('map-filter-toggle--active', filters.panelOpen);
@@ -981,39 +1114,26 @@ function renderMapSurface(
 
   function handleFilterPanelChange(scope: MapFilterChangeScope): void {
     if (scope === 'panel') {
-      syncFilterPanelVisibility();
-      renderMapMarkers(surface, map, points, filters, viewBounds, viewState);
+      // The panel patches itself in place, so the control that was just used keeps keyboard focus.
+      filterPanel.update(state.points);
+      renderMapMarkers(surface, state.map, state.points, filters, readViewBounds(state.map, state.viewState), state.viewState);
       return;
     }
 
     onFilterChange(scope);
   }
 
-  function renderVisibleFilterPanel(): HTMLElement {
-    return renderMapFilterPanel(points.filter((point) => presentKinds.has(point.kind)), filters, handleFilterPanelChange);
-  }
-
   function syncFilterPanelVisibility(): void {
-    const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const restoreFilterSearch = activeElement?.matches('input[aria-label="Filter map entities"]') === true;
-    const searchSelectionStart = restoreFilterSearch && activeElement instanceof HTMLInputElement
-      ? activeElement.selectionStart
-      : null;
-    const searchSelectionEnd = restoreFilterSearch && activeElement instanceof HTMLInputElement
-      ? activeElement.selectionEnd
-      : null;
-    surface.querySelector('.map-filter-panel')?.remove();
     if (filters.panelOpen) {
-      surface.append(renderVisibleFilterPanel());
-    }
-    updateFilterToggleState();
-    if (restoreFilterSearch) {
-      const nextSearch = surface.querySelector<HTMLInputElement>('input[aria-label="Filter map entities"]');
-      nextSearch?.focus();
-      if (nextSearch && searchSelectionStart !== null && searchSelectionEnd !== null) {
-        nextSearch.setSelectionRange(searchSelectionStart, searchSelectionEnd);
+      if (filterPanel.element.parentElement !== surface) {
+        filterPanel.update(state.points);
+        surface.append(filterPanel.element);
       }
+    } else {
+      filterPanel.element.remove();
     }
+
+    updateFilterToggleState();
   }
 
   filterToggle.addEventListener('click', () => {
@@ -1027,9 +1147,7 @@ function renderMapSurface(
     el('div', { className: 'map-grid', attrs: { 'aria-hidden': 'true' } }),
     renderMapControls(map, getViewState, onViewChange),
     filterToggle,
-    filters.panelOpen
-      ? renderVisibleFilterPanel()
-      : null
+    filters.panelOpen ? filterPanel.element : null
   );
 
   function handleDragMove(event: PointerEvent): void {
@@ -1099,9 +1217,135 @@ function renderMapSurface(
     onViewChange(zoomViewStateAtCenter(map, state, state.zoom * factor));
   });
 
+  // Arrow keys move between the markers; only the current one is a tab stop, so Tab passes over the rest.
+  surface.addEventListener('focusin', (event) => {
+    const marker = (event.target as HTMLElement | null)?.closest<HTMLElement>('.map-marker');
+    if (marker) {
+      setRovingMarker(surface, marker);
+    }
+  });
+  surface.addEventListener('keydown', (event) => {
+    const marker = (event.target as HTMLElement | null)?.closest<HTMLElement>('.map-marker');
+    if (!marker) {
+      return;
+    }
+
+    const markers = Array.from(surface.querySelectorAll<HTMLElement>('.map-marker'));
+    const index = markers.indexOf(marker);
+    let next: HTMLElement | undefined;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      next = markers[(index + 1) % markers.length];
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      next = markers[(index - 1 + markers.length) % markers.length];
+    } else if (event.key === 'Home') {
+      next = markers[0];
+    } else if (event.key === 'End') {
+      next = markers[markers.length - 1];
+    }
+
+    if (next) {
+      event.preventDefault();
+      next.focus();
+    }
+  });
+
   renderMapMarkers(surface, map, points, filters, viewBounds, viewState);
 
   return surface;
+}
+
+// What a map surface keeps between polls. The surface and its markers are patched, never rebuilt.
+type SurfaceState = {
+  markers: Map<string, HTMLElement>;
+  // The marker that is the tab stop (and where the arrow keys continue from).
+  rovingKey: string | null;
+  points: LayerPoint[];
+  map: MapState;
+  viewState: MapViewState;
+  panel: MapFilterPanel;
+};
+
+const surfaceStates = new WeakMap<HTMLElement, SurfaceState>();
+
+function setRovingMarker(surface: HTMLElement, current: HTMLElement | undefined): void {
+  const state = surfaceStates.get(surface);
+  if (state) {
+    state.rovingKey = current?.dataset.markerKey ?? null;
+  }
+
+  for (const marker of surface.querySelectorAll<HTMLElement>('.map-marker')) {
+    marker.tabIndex = marker === current ? 0 : -1;
+  }
+}
+
+// A marker is created once per point and then moved, so the one with keyboard focus is still there after a poll.
+function createMapMarker(point: LayerPoint, key: string): HTMLElement {
+  const marker = el('span', {
+    className: `map-marker map-marker--${point.kind}${point.iconUrl ? ' map-marker--icon' : ''}`,
+    attrs: { role: 'img', tabindex: '-1', 'data-marker-key': key }
+  });
+  const markerIcon = point.iconUrl
+    ? el('img', { attrs: { src: point.iconUrl, alt: `${point.name} icon`, loading: 'lazy', decoding: 'async' } })
+    : null;
+  markerIcon?.addEventListener('load', () => {
+    if (markerIcon.naturalWidth > 0) {
+      marker.classList.add('map-marker--image-ready');
+    }
+  }, { once: true });
+  markerIcon?.addEventListener('error', () => {
+    if (point.kind === 'resource') {
+      marker.remove();
+      return;
+    }
+
+    marker.classList.remove('map-marker--icon');
+    marker.classList.remove('map-marker--image-ready');
+    markerIcon.remove();
+  }, { once: true });
+  if (markerIcon?.complete && markerIcon.naturalWidth > 0) {
+    marker.classList.add('map-marker--image-ready');
+  }
+  append(
+    marker,
+    markerIcon,
+    el('span', { className: 'sr-only', text: point.name })
+  );
+  return marker;
+}
+
+function placeMapMarker(
+  marker: HTMLElement,
+  point: LayerPoint,
+  orientation: MapOrientation,
+  viewBounds: MapBounds | null,
+  iconSize: number
+): void {
+  // A downed player is told apart by the label as well as by the colour.
+  const down = point.kind === 'player' && point.alive === false;
+  const label = `${point.name}${down ? ' (down)' : ''} ${pointCoordinates(point)}`;
+  marker.setAttribute('title', label);
+  marker.setAttribute('aria-label', label);
+  marker.setAttribute('data-label', point.name);
+  marker.setAttribute('data-coordinates', pointCoordinates(point));
+  marker.classList.toggle('map-marker--down', point.alive === false);
+  const name = marker.querySelector<HTMLElement>('.sr-only');
+  if (name && name.textContent !== point.name) {
+    name.textContent = point.name;
+  }
+
+  if (point.iconUrl) {
+    marker.style.setProperty('--map-marker-icon-size', `${iconSize}px`);
+  }
+
+  const screen = worldToScreen(orientation, point.x, point.y);
+  const left = viewBounds
+    ? ((screen.u - viewBounds.minX) / (viewBounds.maxX - viewBounds.minX)) * 100
+    : 50 + screen.u / 20;
+  const top = viewBounds
+    ? ((screen.v - viewBounds.minY) / (viewBounds.maxY - viewBounds.minY)) * 100
+    : 50 - screen.v / 20;
+  marker.style.left = `${Math.max(1.5, Math.min(98.5, left))}%`;
+  marker.style.top = `${Math.max(1.5, Math.min(98.5, top))}%`;
 }
 
 function renderMapMarkers(
@@ -1112,59 +1356,49 @@ function renderMapMarkers(
   viewBounds: MapBounds | null,
   viewState: MapViewState
 ): void {
-  surface.querySelectorAll('.map-marker, .map-empty').forEach((node) => node.remove());
-  const visiblePoints = points.filter((point) => shouldShowPoint(point, filters, map));
-  const iconSize = markerIconSize(viewState);
-  for (const point of visiblePoints) {
-    const marker = el('span', {
-      className: `map-marker map-marker--${point.kind}${point.iconUrl ? ' map-marker--icon' : ''}${point.alive === false ? ' map-marker--down' : ''}`,
-      attrs: {
-        title: `${point.name} ${pointCoordinates(point)}`,
-        'aria-label': `${point.name} ${pointCoordinates(point)}`,
-        'data-label': point.name,
-        'data-coordinates': pointCoordinates(point),
-        tabindex: '0'
-      }
-    });
-    if (point.iconUrl) {
-      marker.style.setProperty('--map-marker-icon-size', `${iconSize}px`);
-    }
-    const markerIcon = point.iconUrl
-      ? el('img', { attrs: { src: point.iconUrl, alt: `${point.name} icon`, loading: 'lazy', decoding: 'async' } })
-      : null;
-    markerIcon?.addEventListener('load', () => {
-      if (markerIcon.naturalWidth > 0) {
-        marker.classList.add('map-marker--image-ready');
-      }
-    }, { once: true });
-    markerIcon?.addEventListener('error', () => {
-      if (point.kind === 'resource') {
-        marker.remove();
-        return;
-      }
-
-      marker.classList.remove('map-marker--icon');
-      marker.classList.remove('map-marker--image-ready');
-      markerIcon.remove();
-    }, { once: true });
-    if (markerIcon?.complete && markerIcon.naturalWidth > 0) {
-      marker.classList.add('map-marker--image-ready');
-    }
-    append(
-      marker,
-      markerIcon,
-      el('span', { className: 'sr-only', text: point.name })
-    );
-    const left = viewBounds
-      ? ((point.x - viewBounds.minX) / (viewBounds.maxX - viewBounds.minX)) * 100
-      : 50 + point.x / 20;
-    const top = viewBounds
-      ? ((point.y - viewBounds.minY) / (viewBounds.maxY - viewBounds.minY)) * 100
-      : 50 - point.y / 20;
-    marker.style.left = `${Math.max(1.5, Math.min(98.5, left))}%`;
-    marker.style.top = `${Math.max(1.5, Math.min(98.5, top))}%`;
-    surface.append(marker);
+  const state = surfaceStates.get(surface);
+  if (!state) {
+    return;
   }
+
+  state.points = points;
+  state.map = map;
+  state.viewState = viewState;
+  surface.querySelectorAll('.map-empty').forEach((node) => node.remove());
+  const visiblePoints = points.filter((point) => shouldShowPoint(point, filters, map));
+  const orientation = mapOrientation(map);
+  const iconSize = markerIconSize(viewState);
+
+  // Two points can share an identity (same kind, name and cell); the occurrence number keeps each on its own marker.
+  const seen = new Map<string, number>();
+  const wanted = visiblePoints.map((point) => {
+    const base = storedPointKey(point);
+    const occurrence = seen.get(base) ?? 0;
+    seen.set(base, occurrence + 1);
+    return { point, key: occurrence === 0 ? base : `${base}#${occurrence}` };
+  });
+
+  const wantedKeys = new Set(wanted.map((entry) => entry.key));
+  for (const [key, marker] of Array.from(state.markers)) {
+    if (!wantedKeys.has(key)) {
+      marker.remove();
+      state.markers.delete(key);
+    }
+  }
+
+  for (const { point, key } of wanted) {
+    let marker = state.markers.get(key);
+    if (!marker) {
+      marker = createMapMarker(point, key);
+      state.markers.set(key, marker);
+      surface.append(marker);
+    }
+
+    placeMapMarker(marker, point, orientation, viewBounds, iconSize);
+  }
+
+  const current = Array.from(surface.querySelectorAll<HTMLElement>('.map-marker'));
+  setRovingMarker(surface, current.find((marker) => marker.dataset.markerKey === state.rovingKey) ?? current[0]);
 
   if (visiblePoints.length === 0) {
     append(surface, el('p', { className: 'map-empty', text: points.length > 0 ? 'All map layers hidden.' : 'No live map points returned by WindrosePlus.' }));
@@ -1229,6 +1463,10 @@ function syncMapViewport(
   }
 
   renderMapMarkers(surface, map, points, filters, viewBounds, viewState);
+  // New players and creatures reach the filter panel too, without it being rebuilt.
+  if (filters.panelOpen) {
+    surfaceStates.get(surface)?.panel.update(points);
+  }
 }
 
 function mapStructureSignature(map: MapState): string {
@@ -1240,6 +1478,7 @@ function mapStructureSignature(map: MapState): string {
       worldMaxX: map.info.worldMaxX,
       worldMinY: map.info.worldMinY,
       worldMaxY: map.info.worldMaxY,
+      orientation: map.info.orientation,
       islandBounds: map.info.islandBounds,
       generation: map.info.generation
     }
@@ -1417,12 +1656,18 @@ function renderMapSummary(map: MapState, points: LayerPoint[]): HTMLElement {
   append(
     summary,
     el('span', { className: `status-chip ${map.info.ready ? 'status-chip--ok' : 'status-chip--warn'}`, text: map.info.ready ? 'Ready' : 'Not ready' }),
-    el('span', { text: `${players} players` }),
-    el('span', { text: `${ships} ships` }),
-    el('span', { text: `${actors} actors` }),
+    el('span', { text: `${players} ${players === 1 ? 'player' : 'players'}` }),
+    el('span', { text: `${ships} ${ships === 1 ? 'ship' : 'ships'}` }),
+    el('span', { text: `${actors} ${actors === 1 ? 'actor' : 'actors'}` }),
     map.info.error ? el('span', { className: 'status-chip status-chip--warn', text: map.info.error }) : null
   );
   return summary;
+}
+
+function unsupportedOrientationMessage(map: MapState): string {
+  const raw = typeof map.info.orientation === 'string' ? map.info.orientation.slice(0, 64) : typeof map.info.orientation;
+  return map.info.error ??
+    `Map tiles use an unsupported orientation (${raw}). Update WRSM or regenerate the map with a matching WindrosePlus version.`;
 }
 
 function renderMapData(
@@ -1434,6 +1679,10 @@ function renderMapData(
   onFilterChange: (scope: MapFilterChangeScope) => void,
   onViewChange: (nextState: MapViewState) => void
 ): HTMLElement[] {
+  if (parseMapOrientation(map.info.orientation) === null) {
+    return [errorState(unsupportedOrientationMessage(map))];
+  }
+
   return [
     renderMapSurface(map, points, filters, viewState, getViewState, onFilterChange, onViewChange),
     renderMapSummary(map, points)
@@ -1615,6 +1864,10 @@ export async function renderMapView(_context: ViewContext): Promise<HTMLElement>
 
   function updateMapViewport(): void {
     if (!currentMap) {
+      return;
+    }
+
+    if (parseMapOrientation(currentMap.info.orientation) === null) {
       return;
     }
 

@@ -22,7 +22,10 @@ public static class StatusEndpoints
                 return Results.Unauthorized();
             }
 
-            if (dataFiles.ReadStatus() is { } snapshot)
+            // The status file outlives the game: an old snapshot is not the server's state, so it is never served as
+            // if it were. WindrosePlus is asked instead, and its own data is held to the same age limit.
+            if (dataFiles.ReadStatus() is { } snapshot &&
+                WindrosePlusFreshness.IsFresh(snapshot.Timestamp, DateTimeOffset.UtcNow))
             {
                 return Results.Ok(snapshot);
             }
@@ -33,6 +36,11 @@ public static class StatusEndpoints
                     windrose.GetStatusAsync,
                     ct,
                     WindrosePlusTimeout.ReadTimeout(config));
+                if (status.Timestamp.HasValue && !WindrosePlusFreshness.IsFresh(status.Timestamp, DateTimeOffset.UtcNow))
+                {
+                    return WindrosePlusReadFailure.BadGateway();
+                }
+
                 return Results.Ok(status);
             }
             catch (Exception ex) when (WindrosePlusReadFailure.IsDependencyFailure(ex))
