@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace WRSM.Server.Backups;
 
 // On-disk layout: <backup root>/<serverId>/<mode>/<yyyyMMdd-HHmmss-fff>. Older installs hold folders named
-// <yyyyMMdd-HHmmss> (optionally with a -N counter) and <backup root>/hourly|daily|weekly/<name> folders with no server
+// <yyyyMMdd-HHmmss> (optionally with a -N counter) and <backup root>/hourly|daily/<name> folders with no server
 // scope; those are "legacy" backups.
 internal static class BackupLayout
 {
@@ -53,11 +53,6 @@ internal static class BackupLayout
     private const int MaxServerIdLength = 64;
     private const int MaxIdLength = 200;
     private static readonly string[] LegacyModeFolders = ["hourly", "daily"];
-
-    // Weekly backups only ever come from an external script. A server may already be called "weekly", so this name is not
-    // reserved the way the two above are: its backups sit one level deeper (weekly/<mode>/<name>) and are told apart by that.
-    private const string LegacyWeeklyFolder = "weekly";
-    public static readonly string[] LegacyFolders = [.. LegacyModeFolders, LegacyWeeklyFolder];
 
     public static string ModeFolder(ManualBackupMode mode)
     {
@@ -212,8 +207,7 @@ internal static class BackupLayout
 
         if (segments.Length == 2)
         {
-            if (!LegacyFolders.Contains(segments[0], StringComparer.OrdinalIgnoreCase) ||
-                (string.Equals(segments[0], LegacyWeeklyFolder, StringComparison.OrdinalIgnoreCase) && !TryParseFolderTimestamp(segments[1], out _)))
+            if (!IsLegacyModeFolder(segments[0]))
             {
                 error = "Backup id is invalid.";
                 return false;
@@ -260,7 +254,7 @@ internal static class BackupLayout
         return true;
     }
 
-    public static bool IsSafeSegment(string segment)
+    private static bool IsSafeSegment(string segment)
     {
         if (string.IsNullOrWhiteSpace(segment) ||
             segment is "." or ".." ||

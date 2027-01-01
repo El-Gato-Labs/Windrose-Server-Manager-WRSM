@@ -116,8 +116,6 @@ public sealed class ManualBackupService : IManualBackupRunner
             true,
             "WRSM native backup",
             TimeZoneResolver.DisplayId(_config.Backups.TimeZoneId),
-            _config.Backups.HourlyTaskName,
-            _config.Backups.DailyTaskName,
             ListBackups(directory, GetActiveServer().ServerId),
             recovery.Notice,
             recovery.Blocked);
@@ -441,10 +439,7 @@ public sealed class ManualBackupService : IManualBackupRunner
             var complete = stats.SkippedCount == 0;
             var worldIslandId = BackupWorldInspector.ReadWorldIslandId(
                 Path.Combine(workingDirectory, "R5", "ServerDescription.json"));
-            var hasWorld = DetectHasWorld(
-                workingDirectory,
-                Path.Combine(workingDirectory, Path.Combine(BackupLayout.SaveProfilesPath)),
-                worldIslandId);
+            var hasWorld = DetectHasWorld(workingDirectory, worldIslandId);
             var runningText = takenWhileRunning == true ? " while the server was running" : "";
             var metadata = JsonSerializer.Serialize(
                 new
@@ -992,11 +987,13 @@ public sealed class ManualBackupService : IManualBackupRunner
 
     // Whether the SaveProfiles copied into a backup folder holds a world the game could load. IO problems count as no world:
     // a backup that cannot be inspected must not be counted on to be restorable.
-    private bool DetectHasWorld(string backupDirectory, string saveProfiles, string? worldIslandId)
+    private bool DetectHasWorld(string backupDirectory, string? worldIslandId)
     {
         try
         {
-            return BackupWorldInspector.SaveProfilesHaveWorld(saveProfiles, worldIslandId);
+            return BackupWorldInspector.SaveProfilesHaveWorld(
+                Path.Combine(backupDirectory, Path.Combine(BackupLayout.SaveProfilesPath)),
+                worldIslandId);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1006,7 +1003,7 @@ public sealed class ManualBackupService : IManualBackupRunner
     }
 
     // Backups made before the world check was recorded carry no HasWorld; their folder is inspected once and remembered.
-    private bool HasWorld(DirectoryInfo directory, BackupMetadata metadata, bool legacy)
+    private bool HasWorld(DirectoryInfo directory, BackupMetadata metadata)
     {
         if (metadata.HasWorld is { } recorded)
         {
@@ -1019,9 +1016,9 @@ public sealed class ManualBackupService : IManualBackupRunner
             return cached.HasWorld;
         }
 
-        var contents = BackupContents.Locate(directory.FullName, metadata, legacy);
-        var worldIslandId = metadata.WorldIslandId ?? BackupWorldInspector.ReadWorldIslandId(contents.ServerDescription);
-        var hasWorld = DetectHasWorld(directory.FullName, contents.SaveProfiles, worldIslandId);
+        var worldIslandId = metadata.WorldIslandId ??
+            BackupWorldInspector.ReadWorldIslandId(Path.Combine(directory.FullName, Path.Combine(BackupLayout.ServerDescriptionPath)));
+        var hasWorld = DetectHasWorld(directory.FullName, worldIslandId);
         _worldCache[directory.FullName] = (stamp, hasWorld);
         return hasWorld;
     }
@@ -1099,7 +1096,7 @@ public sealed class ManualBackupService : IManualBackupRunner
             path,
             info.Name,
             createdAt,
-            metadata.Complete && HasWorld(info, metadata, legacy: false),
+            metadata.Complete && HasWorld(info, metadata),
             protectedBackupIds.Contains(id));
     }
 
@@ -1182,7 +1179,7 @@ public sealed class ManualBackupService : IManualBackupRunner
             }
         }
 
-        foreach (var legacyFolder in BackupLayout.LegacyFolders)
+        foreach (var legacyFolder in new[] { "hourly", "daily" })
         {
             AddEntries(entries, Path.Combine(directory, legacyFolder), null, legacyFolder);
         }
@@ -1198,15 +1195,13 @@ public sealed class ManualBackupService : IManualBackupRunner
         foreach (var backup in SafeEnumerateDirectories(modeRoot))
         {
             var info = new DirectoryInfo(backup);
-            var id = BackupLayout.BuildId(serverId, modeFolder, info.Name);
-            // A folder whose id the API would refuse (the mode folders of a server called "weekly") is not a legacy backup.
-            if (BackupLayout.IsInProgress(info.Name) || (serverId is null && !BackupLayout.TryParseId(id, out _, out _)))
+            if (BackupLayout.IsInProgress(info.Name))
             {
                 continue;
             }
 
             var location = new BackupLocation(
-                id,
+                BackupLayout.BuildId(serverId, modeFolder, info.Name),
                 serverId,
                 modeFolder,
                 info.Name,
@@ -1252,7 +1247,7 @@ public sealed class ManualBackupService : IManualBackupRunner
             location.Legacy,
             metadata.ServerName,
             location.ServerId,
-            HasWorld(directory, metadata, location.Legacy),
+            HasWorld(directory, metadata),
             metadata.TakenWhileRunning);
     }
 
@@ -1382,8 +1377,6 @@ public sealed record ManualBackupState(
     bool RunnerAvailable,
     string Runner,
     string TimeZoneId,
-    string HourlyTaskName,
-    string DailyTaskName,
     IReadOnlyList<ManualBackupEntry> Backups,
     string? RecoveryNotice = null,
     bool RecoveryBlocked = false);

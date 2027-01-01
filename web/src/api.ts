@@ -333,7 +333,7 @@ export type ModsState = {
   mods: ModInfo[];
 };
 
-export type BackupMode = 'Hourly' | 'Daily' | 'Weekly' | 'Manual' | 'PreUpdate' | 'PreRestore';
+export type BackupMode = 'Hourly' | 'Daily' | 'Manual' | 'PreUpdate' | 'PreRestore';
 export type BackupRunMode = 'Hourly' | 'Daily' | 'Manual';
 
 export type BackupEntry = {
@@ -360,8 +360,6 @@ export type BackupsState = {
   runnerAvailable: boolean;
   runner?: string;
   timeZoneId?: string;
-  hourlyTaskName: string;
-  dailyTaskName: string;
   // Set when an interrupted restore left the saves in a state that needs attention; recoveryBlocked stops new backups and restores.
   recoveryNotice: string | null;
   recoveryBlocked: boolean;
@@ -510,8 +508,6 @@ export type SettingsState = {
   };
   backups: {
     directory: string;
-    hourlyTaskName: string;
-    dailyTaskName: string;
     registerHostedService: boolean;
     hourlyEnabled: boolean;
     dailyEnabled: boolean;

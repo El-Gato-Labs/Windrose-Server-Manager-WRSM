@@ -100,9 +100,6 @@ public sealed class WrsmScheduledRestartConfig
 public sealed class WrsmBackupsConfig
 {
     public string Directory { get; set; } = "";
-    public string ScriptPath { get; set; } = "";
-    public string DailyTaskName { get; set; } = "Windrose Backup Daily";
-    public string HourlyTaskName { get; set; } = "Windrose Backup Hourly";
     public bool RegisterHostedService { get; set; } = true;
     public bool HourlyEnabled { get; set; } = true;
     public bool DailyEnabled { get; set; } = true;

@@ -55,7 +55,6 @@ type RowControls = {
 const MODE_LABELS: Record<string, string> = {
   Hourly: 'Hourly',
   Daily: 'Daily',
-  Weekly: 'Weekly',
   Manual: 'Manual',
   PreUpdate: 'Before update',
   PreRestore: 'Before restore'
@@ -76,7 +75,7 @@ type DayGroup = {
 
 let idSequence = 0;
 
-// A backup whose type is only known from its folder (hourly, daily, weekly) is of the same type as one that recorded it.
+// A backup whose type is only known from its folder (hourly, daily) is of the same type as one that recorded it.
 function modeKey(mode: string): string {
   return Object.keys(MODE_LABELS).find((key) => key.toLowerCase() === mode.toLowerCase()) ?? mode;
 }

@@ -81,41 +81,9 @@ public static class LocalPathPolicy
         return true;
     }
 
-    public static bool TryNormalizePowerShellScriptPath(
-        string value,
-        string name,
-        bool allowEmpty,
-        out string path,
-        out string error)
-    {
-        if (!TryNormalizeLocalPath(value, name, allowEmpty, out path, out error))
-        {
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return true;
-        }
-
-        if (!Path.GetExtension(path).Equals(".ps1", StringComparison.OrdinalIgnoreCase))
-        {
-            error = $"{name} must point to a local .ps1 script.";
-            path = "";
-            return false;
-        }
-
-        return true;
-    }
-
     public static bool IsLocalSteamCmdPath(string path)
     {
         return TryNormalizeSteamCmdPath(path, "SteamCMD path", allowEmpty: false, out _, out _);
-    }
-
-    public static bool IsLocalPowerShellScriptPath(string path)
-    {
-        return TryNormalizePowerShellScriptPath(path, "backup script", allowEmpty: false, out _, out _);
     }
 
     private static bool TryNormalizeLocalPath(

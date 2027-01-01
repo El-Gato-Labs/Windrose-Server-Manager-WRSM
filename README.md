@@ -59,8 +59,6 @@ Edit common world settings through guided controls, open config files when you n
 
 Back up on demand or on a schedule, see each backup's size and whether it is complete, and download, restore, or delete it. WRSM keeps a set number of hourly, daily, and safety backups (taken before updates and restores). A restore checks that the backup's world exists, saves the current state first, and can recover if WRSM stops partway through. A scheduled backup that was due while another operation ran is taken when that operation ends. The list is grouped by day and can be filtered by type.
 
-WRSM also lists and restores backups made by other tools that hold a single save profile, when each has a `backup-info.json` that names the profile's original path in `SourceProfile`. Restoring one replaces that profile and keeps the others.
-
 Scheduled restarts are off until you turn them on and use the host's time zone by default. When players are online, WRSM waits until the server is empty, warns players and counts down, or restarts immediately, depending on the setting you choose.
 
 Every admin action and server operation goes into the audit log. WRSM keeps the current audit file and the five before it (5 MB each) as `wrsm_data/audit.jsonl` and `audit.1.jsonl` to `audit.5.jsonl`, and 14 days of its own log under `wrsm_data/logs`.

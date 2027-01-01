@@ -142,10 +142,6 @@ Get-ChildItem -LiteralPath $publishDir -Force | ForEach-Object {
 }
 Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination $stagingRoot -Force
 
-$docsTarget = Join-Path $stagingRoot "docs"
-New-Item -ItemType Directory -Path $docsTarget | Out-Null
-Copy-RequiredDirectory -Source (Join-Path $repoRoot "docs\images") -Destination $docsTarget
-
 $installerTarget = Join-Path $stagingRoot "installer"
 New-Item -ItemType Directory -Path $installerTarget | Out-Null
 Copy-Item -LiteralPath (Join-Path $repoRoot "installer\install.ps1") -Destination $installerTarget -Force

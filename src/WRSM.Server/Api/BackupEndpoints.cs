@@ -269,8 +269,6 @@ public static class BackupEndpoints
             runnerAvailable = state.RunnerAvailable,
             runner = state.Runner,
             timeZoneId = state.TimeZoneId,
-            hourlyTaskName = state.HourlyTaskName,
-            dailyTaskName = state.DailyTaskName,
             recoveryNotice = state.RecoveryNotice,
             recoveryBlocked = state.RecoveryBlocked,
             backups = state.Backups.Select(backup => new

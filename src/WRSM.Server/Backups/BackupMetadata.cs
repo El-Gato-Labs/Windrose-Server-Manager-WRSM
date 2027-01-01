@@ -43,7 +43,7 @@ internal sealed record BackupMetadata(
                 : (DateTimeOffset?)null;
             var complete = TryGetBool(root, "Complete", out var recordedComplete)
                 ? recordedComplete
-                : !HasLegacyWarnings(root) && !RobocopyFailed(root);
+                : !HasLegacyWarnings(root);
             long? sizeBytes = TryGetProperty(root, "SizeBytes", out var sizeElement) &&
                 sizeElement.ValueKind == JsonValueKind.Number &&
                 sizeElement.TryGetInt64(out var size)
@@ -80,7 +80,7 @@ internal sealed record BackupMetadata(
     }
 
     // The install a backup was taken from. Older backups only recorded GameDirectory, or the SaveProfiles folder they
-    // copied (<install>/R5/Saved/SaveProfiles, or one profile in it), so the install is derived from those when InstallDir is absent.
+    // copied (<install>/R5/Saved/SaveProfiles), so the install is derived from those when InstallDir is absent.
     private static string? ReadInstallDir(JsonElement root)
     {
         if (TryGetString(root, "InstallDir", out var installDir) && !string.IsNullOrWhiteSpace(installDir))
@@ -96,11 +96,6 @@ internal sealed record BackupMetadata(
         if (TryGetString(root, "SourceProfile", out var sourceProfile) && !string.IsNullOrWhiteSpace(sourceProfile))
         {
             var trimmed = Path.TrimEndingDirectorySeparator(sourceProfile);
-            if (BackupContents.ReadProfileName(sourceProfile) is not null)
-            {
-                trimmed = Path.GetDirectoryName(trimmed) ?? "";
-            }
-
             for (var level = 0; level < BackupLayout.SaveProfilesPath.Length; level++)
             {
                 trimmed = Path.GetDirectoryName(trimmed) ?? "";
@@ -118,14 +113,6 @@ internal sealed record BackupMetadata(
         return TryGetProperty(root, "Warnings", out var warnings) &&
             warnings.ValueKind == JsonValueKind.Array &&
             warnings.GetArrayLength() > 0;
-    }
-
-    // A script that copies with robocopy records its exit code: 8 and above mean some files were not copied.
-    private static bool RobocopyFailed(JsonElement root)
-    {
-        return TryGetProperty(root, "RobocopyExitCode", out var exitCode) &&
-            exitCode.ValueKind == JsonValueKind.Number &&
-            (!exitCode.TryGetInt32(out var code) || code is < 0 or >= 8);
     }
 
     private static bool TryGetProperty(JsonElement root, string name, out JsonElement value)

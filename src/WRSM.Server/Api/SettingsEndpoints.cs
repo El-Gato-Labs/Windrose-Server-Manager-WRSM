@@ -377,8 +377,6 @@ public static class SettingsEndpoints
             backups = new
             {
                 directory = config.Backups.GetEffectiveDirectory(),
-                hourlyTaskName = config.Backups.HourlyTaskName,
-                dailyTaskName = config.Backups.DailyTaskName,
                 registerHostedService = config.Backups.RegisterHostedService,
                 hourlyEnabled = config.Backups.HourlyEnabled,
                 dailyEnabled = config.Backups.DailyEnabled,

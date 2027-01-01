@@ -158,8 +158,8 @@ public sealed class BackupRestoreService
             return Fail(BackupOperationOutcome.Conflict, recovery.Notice!);
         }
 
-        var contents = BackupContents.Locate(backupPath, BackupMetadata.Read(backupPath, entry.Legacy), entry.Legacy);
-        if (!Directory.Exists(contents.SaveProfiles))
+        var backupSaveProfiles = Path.Combine(backupPath, Path.Combine(BackupLayout.SaveProfilesPath));
+        if (!Directory.Exists(backupSaveProfiles))
         {
             return Fail(BackupOperationOutcome.Conflict, "The backup contains no save data to restore.");
         }
@@ -170,7 +170,7 @@ public sealed class BackupRestoreService
             string? worldProblem;
             try
             {
-                worldProblem = CheckWorld(gameDirectory, contents);
+                worldProblem = CheckWorld(gameDirectory, backupPath, backupSaveProfiles);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -221,7 +221,7 @@ public sealed class BackupRestoreService
         // The staged and replaced folders created below exist on purpose until the restore ends, so interrupted-restore
         // detection must not report them while this process is the one making them.
         using var swapScope = _backups.Recovery.BeginMutation();
-        var units = PlanUnits(request, backupPath, contents, gameDirectory);
+        var units = PlanUnits(request, backupPath, backupSaveProfiles, gameDirectory);
         _operations.AppendLog($"Restore: copying {entry.Id} next to the live data");
         try
         {
@@ -248,27 +248,6 @@ public sealed class BackupRestoreService
                 BackupOperationOutcome.Failed,
                 $"Restore failed while copying the backup, so nothing was changed: {ex.Message}",
                 preRestoreBackupId);
-        }
-
-        // A single profile joins the ones that are kept, and the server picks its world from all of them. Only the staged
-        // result shows whether that will still be the restored one.
-        if (!request.Force && contents.SingleProfile is { } restoredProfile)
-        {
-            string? stagedProblem;
-            try
-            {
-                stagedProblem = CheckStagedProfile(gameDirectory, contents, units, restoredProfile);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                stagedProblem = $"The restored save data could not be inspected, so nothing was changed: {ex.Message}";
-            }
-
-            if (stagedProblem is not null)
-            {
-                DiscardStaged(units);
-                return Fail(BackupOperationOutcome.Conflict, stagedProblem, preRestoreBackupId);
-            }
         }
 
         Checkpoint?.Invoke("staged");
@@ -354,16 +333,24 @@ public sealed class BackupRestoreService
     }
 
     // Returns a message when the backup would make the server generate a new world, otherwise null.
-    private static string? CheckWorld(string gameDirectory, BackupContents contents)
+    private static string? CheckWorld(string gameDirectory, string backupPath, string backupSaveProfiles)
     {
-        var worldId = ReadRestoredWorldId(gameDirectory, contents);
+        var backupDescription = Path.Combine(backupPath, Path.Combine(BackupLayout.ServerDescriptionPath));
+        var worldId = BackupWorldInspector.ReadWorldIslandId(backupDescription);
+        if (worldId is null && !File.Exists(backupDescription))
+        {
+            // The backup carries no description, so the live one stays in place and decides which world loads.
+            worldId = BackupWorldInspector.ReadWorldIslandId(
+                Path.Combine(gameDirectory, Path.Combine(BackupLayout.ServerDescriptionPath)));
+        }
+
         if (worldId is null)
         {
             return "The backup does not record a WorldIslandId, so WRSM cannot confirm the saved world matches. " +
                 "Set force to restore it anyway.";
         }
 
-        var world = BackupWorldInspector.FindWorld(contents.SaveProfiles, worldId);
+        var world = BackupWorldInspector.FindWorld(backupSaveProfiles, worldId);
         if (world.Path is null)
         {
             return $"ServerDescription.json points at world '{worldId}' but the backup's save data has no usable matching Worlds/{worldId} folder ({world.Error}) " +
@@ -371,38 +358,6 @@ public sealed class BackupRestoreService
         }
 
         return null;
-    }
-
-    // The world the server will be told to load once the backup is restored.
-    private static string? ReadRestoredWorldId(string gameDirectory, BackupContents contents)
-    {
-        var worldId = BackupWorldInspector.ReadWorldIslandId(contents.ServerDescription);
-        if (worldId is null && !File.Exists(contents.ServerDescription))
-        {
-            // The backup carries no description, so the live one stays in place and decides which world loads.
-            worldId = BackupWorldInspector.ReadWorldIslandId(
-                Path.Combine(gameDirectory, Path.Combine(BackupLayout.ServerDescriptionPath)));
-        }
-
-        return worldId;
-    }
-
-    // Returns a message when the server would not load the restored profile's world, otherwise null.
-    private static string? CheckStagedProfile(string gameDirectory, BackupContents contents, IReadOnlyList<SwapUnit> units, string profile)
-    {
-        var staged = units.Single(static unit => unit.SingleProfile is not null).Staged;
-        var world = BackupWorldInspector.FindWorld(staged, ReadRestoredWorldId(gameDirectory, contents));
-        if (world.Path is null)
-        {
-            return $"With the backup's profile '{profile}' next to the profiles this install already has, the server could not tell which world to load ({world.Error}) " +
-                "Nothing was changed. Set force to restore it anyway.";
-        }
-
-        var loaded = Path.GetRelativePath(staged, world.Path).Split(Path.DirectorySeparatorChar)[0];
-        return string.Equals(loaded, profile, StringComparison.OrdinalIgnoreCase)
-            ? null
-            : $"The server would load its world from the profile '{loaded}' that this install already has, not from the backup's profile '{profile}'. " +
-                "Nothing was changed. Set force to restore it anyway.";
     }
 
     // Whether the live SaveProfiles holds the world ServerDescription.json names, judged the way a backup of it will be
@@ -438,22 +393,16 @@ public sealed class BackupRestoreService
     private static List<SwapUnit> PlanUnits(
         BackupRestoreRequest request,
         string backupPath,
-        BackupContents contents,
+        string backupSaveProfiles,
         string gameDirectory)
     {
         var stamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
         var units = new List<SwapUnit>
         {
-            CreateUnit(
-                "save data",
-                Path.Combine(gameDirectory, Path.Combine(BackupLayout.SaveProfilesPath)),
-                contents.SaveProfiles,
-                isFile: false,
-                stamp,
-                contents.SingleProfile)
+            CreateUnit("save data", Path.Combine(gameDirectory, Path.Combine(BackupLayout.SaveProfilesPath)), backupSaveProfiles, isFile: false, stamp)
         };
 
-        var backupDescription = contents.ServerDescription;
+        var backupDescription = Path.Combine(backupPath, Path.Combine(BackupLayout.ServerDescriptionPath));
         if (File.Exists(backupDescription))
         {
             units.Add(CreateUnit(
@@ -484,7 +433,7 @@ public sealed class BackupRestoreService
         return units;
     }
 
-    private static SwapUnit CreateUnit(string label, string live, string source, bool isFile, string stamp, string? singleProfile = null)
+    private static SwapUnit CreateUnit(string label, string live, string source, bool isFile, string stamp)
     {
         var replaced = live + BackupLayout.ReplacedMarker + stamp;
         for (var index = 1; SwapIo.Exists(replaced, isFile) && index < 1000; index++)
@@ -492,7 +441,7 @@ public sealed class BackupRestoreService
             replaced = $"{live}{BackupLayout.ReplacedMarker}{stamp}-{index}";
         }
 
-        return new SwapUnit(label, live, source, live + BackupLayout.RestoringSuffix, replaced, isFile, singleProfile);
+        return new SwapUnit(label, live, source, live + BackupLayout.RestoringSuffix, replaced, isFile);
     }
 
     private static void Stage(SwapUnit unit, CancellationToken cancellationToken)
@@ -512,12 +461,6 @@ public sealed class BackupRestoreService
             return;
         }
 
-        if (unit.SingleProfile is { } profile)
-        {
-            StageProfile(unit, profile, cancellationToken);
-            return;
-        }
-
         CopyDirectory(unit.Source, unit.Staged, cancellationToken);
         var expected = Measure(unit.Source);
         var actual = Measure(unit.Staged);
@@ -525,44 +468,6 @@ public sealed class BackupRestoreService
         {
             throw new IOException(
                 $"The copy of {unit.Label} does not match the backup ({actual.Files} of {expected.Files} files, {actual.Bytes} of {expected.Bytes} bytes).");
-        }
-    }
-
-    // The backup holds one profile, so the staged save data is the live save data with only that profile exchanged. The
-    // swap still replaces the whole folder, which keeps it one rename that recovery knows how to finish or undo.
-    private static void StageProfile(SwapUnit unit, string profile, CancellationToken cancellationToken)
-    {
-        Directory.CreateDirectory(unit.Staged);
-        if (Directory.Exists(unit.Live))
-        {
-            foreach (var file in Directory.GetFiles(unit.Live))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                File.Copy(file, Path.Combine(unit.Staged, Path.GetFileName(file)), overwrite: true);
-            }
-
-            foreach (var directory in Directory.GetDirectories(unit.Live))
-            {
-                var name = Path.GetFileName(directory);
-                if (!string.Equals(name, profile, StringComparison.OrdinalIgnoreCase))
-                {
-                    CopyVerified(directory, Path.Combine(unit.Staged, name), $"the kept profile {name}", cancellationToken);
-                }
-            }
-        }
-
-        CopyVerified(Path.Combine(unit.Source, profile), Path.Combine(unit.Staged, profile), unit.Label, cancellationToken);
-    }
-
-    private static void CopyVerified(string source, string destination, string label, CancellationToken cancellationToken)
-    {
-        CopyDirectory(source, destination, cancellationToken);
-        var expected = Measure(source);
-        var actual = Measure(destination);
-        if (expected != actual)
-        {
-            throw new IOException(
-                $"The copy of {label} does not match its source ({actual.Files} of {expected.Files} files, {actual.Bytes} of {expected.Bytes} bytes).");
         }
     }
 
@@ -782,7 +687,7 @@ public sealed class BackupRestoreService
 
     private sealed class SwapUnit
     {
-        public SwapUnit(string label, string live, string source, string staged, string replaced, bool isFile, string? singleProfile)
+        public SwapUnit(string label, string live, string source, string staged, string replaced, bool isFile)
         {
             Label = label;
             Live = live;
@@ -790,7 +695,6 @@ public sealed class BackupRestoreService
             Staged = staged;
             Replaced = replaced;
             IsFile = isFile;
-            SingleProfile = singleProfile;
         }
 
         public string Label { get; }
@@ -804,9 +708,6 @@ public sealed class BackupRestoreService
         public string Replaced { get; }
 
         public bool IsFile { get; }
-
-        // Set when Source holds only this profile of the save data; the live folder's other profiles are kept.
-        public string? SingleProfile { get; }
 
         public bool LiveMovedAside { get; set; }
 
