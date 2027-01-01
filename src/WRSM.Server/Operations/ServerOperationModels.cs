@@ -20,7 +20,8 @@ public enum WatchdogMode
 {
     Enabled,
     Disabled,
-    PausedByOperation
+    PausedByOperation,
+    Suspended
 }
 
 public enum ServerOperationKind
@@ -30,7 +31,9 @@ public enum ServerOperationKind
     Stop,
     Restart,
     RestartWithUpdate,
-    UpdateWhileStopped
+    UpdateWhileStopped,
+    Restore,
+    ConfigChange
 }
 
 public enum ServerOperationPhase
@@ -43,7 +46,8 @@ public enum ServerOperationPhase
     StartingWindrosePlus,
     StartingGame,
     Completed,
-    Failed
+    Failed,
+    Restoring
 }
 
 public sealed record ManagedProcessSnapshot(
@@ -67,9 +71,13 @@ public sealed record ServerStateSnapshot(
     ManagedProcessSnapshot WindrosePlusDashboard,
     WatchdogMode WatchdogMode,
     bool WatchdogEnabled,
+    string? WatchdogSuspendedReason,
     bool MaintenanceMode,
     ServerOperationSnapshot? ActiveOperation,
-    IReadOnlyList<string> OperationLog);
+    IReadOnlyList<string> OperationLog,
+    // Set while the game process runs but has stopped producing the WindrosePlus and WRSM plugin signals it produced
+    // earlier in this run: when it was last seen responding. Detection only; nothing restarts a frozen server.
+    DateTimeOffset? NotRespondingSince = null);
 
 public sealed record Capability(
     string Name,

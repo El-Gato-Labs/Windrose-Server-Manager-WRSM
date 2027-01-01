@@ -1,52 +1,69 @@
-import { getSettings, selectSettingsPath, updateSettings, type Capability, type SettingsPathPickerKind, type SettingsState, type SettingsUpdate } from '../api';
-import { append, el, errorState, icon, inFlightGuard, readOnlyNotice, tableScroll, type ViewContext, workspace } from '../dom';
+import {
+  getDiagnosticsBundle,
+  getSettings,
+  getStartup,
+  selectSettingsPath,
+  sendTestAlert,
+  setStartup,
+  updateSettings,
+  type Capability,
+  type SettingsPathPickerKind,
+  type SettingsState,
+  type StartupState
+} from '../api';
+import {
+  append,
+  el,
+  errorState,
+  icon,
+  hasUnsavedEdits,
+  inFlightGuard,
+  mayRebuildOnRefresh,
+  readOnlyNotice,
+  setDirty,
+  saveBlob,
+  tableScroll,
+  type ViewContext,
+  workspace
+} from '../dom';
+import {
+  createSettingsFormModel,
+  patchSection,
+  type FieldHandle,
+  type SelectOption
+} from './settingsFields';
+import { errorMessage, inGameWarningBlocker, readApiFailure, readGameGate, type GameGate } from './viewSupport';
 
-function bool(value: boolean): string {
-  return value ? 'Yes' : 'No';
+const IDENTITY_SUBJECT = 'change server identity settings';
+
+function playerPolicyOptions(warningBlocked: boolean): SelectOption[] {
+  return [
+    { value: 'Postpone', label: 'Wait until empty' },
+    { value: 'WarnThenRestart', label: 'Warn players, then restart', disabled: warningBlocked },
+    { value: 'Force', label: 'Restart immediately' }
+  ];
 }
 
-function field(label: string, control: HTMLElement): HTMLElement {
-  return el('label', { className: 'settings-field' }, el('span', { text: label }), control);
+const WARNING_MINUTES_MIN = 1;
+const WARNING_MINUTES_MAX = 60;
+const WARNING_MINUTES_COUNT = 5;
+
+type MessageTone = 'status' | 'alert';
+
+function showMessage(output: HTMLElement, message: string, tone: MessageTone = 'status'): void {
+  output.setAttribute('role', tone);
+  output.textContent = message;
 }
 
-function textInput(label: string, value: string, ariaLabel = label): HTMLInputElement {
-  const input = el('input', { attrs: { 'aria-label': ariaLabel } });
-  input.type = 'text';
-  input.value = value;
-  return input;
-}
-
-function timeInput(label: string, value: string, ariaLabel = label): HTMLInputElement {
-  const input = el('input', { attrs: { 'aria-label': ariaLabel } });
-  input.type = 'time';
-  input.value = value;
-  return input;
-}
-
-function numberInput(label: string, value: number, min: number, max: number, ariaLabel = label): HTMLInputElement {
-  const input = el('input', { attrs: { 'aria-label': ariaLabel } });
-  input.type = 'number';
-  input.min = String(min);
-  input.max = String(max);
-  input.value = String(value);
-  return input;
-}
-
-function passwordInput(label: string, ariaLabel = label): HTMLInputElement {
-  const input = el('input', { attrs: { 'aria-label': ariaLabel, autocomplete: 'new-password' } });
-  input.type = 'password';
-  return input;
-}
-
-function passwordInputWithToggle(input: HTMLInputElement): HTMLElement {
-  const toggle = el('button', { className: 'password-toggle', attrs: { 'aria-label': 'Show server password' } });
+function passwordInputWithToggle(input: HTMLInputElement, name = 'server password'): HTMLElement {
+  const toggle = el('button', { className: 'password-toggle', attrs: { 'aria-label': `Show ${name}` } });
   toggle.type = 'button';
   append(toggle, icon('eye'), icon('eye-off'));
   toggle.addEventListener('click', () => {
     const showing = input.type === 'password';
     input.type = showing ? 'text' : 'password';
     toggle.classList.toggle('password-toggle--visible', showing);
-    toggle.setAttribute('aria-label', showing ? 'Hide server password' : 'Show server password');
+    toggle.setAttribute('aria-label', `${showing ? 'Hide' : 'Show'} ${name}`);
   });
 
   return el('div', { className: 'password-field' }, input, toggle);
@@ -69,25 +86,20 @@ function pathInputWithPicker(
     }
 
     inFlightGuard([choose], async () => {
-      output.textContent = `Choosing ${label}...`;
+      showMessage(output, `Choosing ${label}...`);
       try {
         const result = await selectSettingsPath(kind, context.csrfToken as string);
         input.value = result.path;
-        output.textContent = `${label} selected.`;
+        // The form model tracks edits through input events, so a picked path counts as a change.
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        showMessage(output, `${label} selected.`);
       } catch (error) {
-        output.textContent = error instanceof Error ? error.message : `${label} picker failed`;
+        showMessage(output, errorMessage(error, `${label} picker failed`), 'alert');
       }
     })();
   });
 
   return el('div', { className: 'path-picker-field' }, input, choose);
-}
-
-function checkbox(label: string, checked: boolean, ariaLabel = label): HTMLInputElement {
-  const input = el('input', { attrs: { 'aria-label': ariaLabel } });
-  input.type = 'checkbox';
-  input.checked = checked;
-  return input;
 }
 
 function capabilityTone(capability: Capability): string {
@@ -143,150 +155,654 @@ function renderReadOnlySummary(settings: SettingsState): HTMLElement {
   return summary;
 }
 
-function renderSettingsForm(settings: SettingsState, context: ViewContext, output: HTMLElement): HTMLElement {
-  const form = el('form', { className: 'settings-form' });
+// "" means the host's own time zone. A stored id the host no longer lists stays selectable so saving never rewrites it.
+function timeZoneOptions(settings: SettingsState, current: string): SelectOption[] {
+  const options: SelectOption[] = [
+    { value: '', label: `Host time (${settings.hostTimeZoneId})` },
+    ...settings.timeZones.map((zone) => ({ value: zone.id, label: zone.displayName }))
+  ];
+  if (current && !options.some((option) => option.value === current)) {
+    options.push({ value: current, label: current });
+  }
 
-  const serverName = textInput('Server name', settings.gameServer.serverName, 'Server name');
-  const serverPasswordProtected = checkbox('Password protected', settings.gameServer.isPasswordProtected, 'Server password protected');
-  const serverPassword = passwordInput('Server password', 'Server password');
-  serverPassword.value = settings.gameServer.password ?? '';
-  serverPassword.placeholder = settings.gameServer.passwordConfigured ? 'Configured' : '';
-  const maxPlayerCount = numberInput('Max players', settings.gameServer.maxPlayerCount || 8, 1, 128, 'Max player count');
-  const serverRegion = textInput('Region', settings.gameServer.region, 'Server region');
-  const directConnectionPort = numberInput('Direct connection port', settings.gameServer.directConnectionPort || 7777, 1, 65535, 'Direct connection port');
-  const steamCmdPath = textInput('SteamCMD path', settings.operations.steamCmdPath);
-  const steamAppId = textInput('Steam app id', settings.operations.steamAppId);
-  const watchdogEnabled = checkbox('Auto Restart', settings.operations.watchdog.enabled, 'Auto Restart enabled');
-  const watchdogInterval = numberInput('Auto Restart interval', settings.operations.watchdog.intervalSeconds, 5, 3600);
-  const scheduledRestartEnabled = checkbox('Scheduled restart', settings.operations.scheduledRestart.enabled, 'Scheduled restart enabled');
-  const scheduledRestartTime = timeInput('Scheduled restart time', settings.operations.scheduledRestart.timeOfDay, 'Scheduled restart time');
-  const scheduledRestartUpdateFirst = checkbox('Update first', settings.operations.scheduledRestart.updateFirst, 'Update before scheduled restart');
-  const scheduledRestartTimeZone = textInput('Restart time zone', settings.operations.scheduledRestart.timeZoneId, 'Scheduled restart time zone');
-  const backupDirectory = textInput('Backup directory', settings.backups.directory, 'Backup directory');
-  const hourlyEnabled = checkbox('Hourly backup', settings.backups.hourlyEnabled, 'Hourly backup enabled');
-  const hourlyMinute = numberInput('Hourly minute', settings.backups.hourlyMinute, 0, 59, 'Hourly backup minute');
-  const dailyEnabled = checkbox('Daily backup', settings.backups.dailyEnabled, 'Daily backup enabled');
-  const dailyTime = timeInput('Daily backup time', settings.backups.dailyTimeOfDay, 'Daily backup time');
-  const backupTimeZone = textInput('Backup time zone', settings.backups.timeZoneId, 'Backup time zone');
-  const save = el('button', { className: 'button', text: 'Save settings' });
+  return options;
+}
+
+function validateSteamAppId(value: string): string | null {
+  return /^\d+$/.test(value) ? null : 'Steam app id must contain only digits.';
+}
+
+function validateWebhookUrl(value: string): string | null {
+  return !value.trim() || /^https:\/\/\S+$/i.test(value.trim()) ? null : 'Webhook URL must start with https://.';
+}
+
+// Who may be told what: each alert can be turned off on its own.
+const ALERT_KINDS = [
+  ['serverDown', 'Server down'],
+  ['operationFailed', 'Scheduled or automatic action failed'],
+  ['backupFailed', 'Backup failed'],
+  ['updateAvailable', 'Update available'],
+  ['playerActivity', 'Players joining and leaving'],
+  ['lowDisk', 'Low disk space']
+] as const;
+
+type SettingsFormHandle = {
+  element: HTMLFormElement;
+  // Save and what came of it, kept in view below the page while it scrolls.
+  saveBar: HTMLElement;
+  applyGate: (gate: GameGate) => void;
+};
+
+const SETTINGS_SECTIONS = [
+  ['settings-server-identity', 'Server identity'],
+  ['settings-operations', 'Operations'],
+  ['settings-automation', 'Scheduled restart'],
+  ['settings-backups', 'Backups'],
+  ['settings-alerts', 'Alerts'],
+  ['settings-wrsm', 'WRSM'],
+  ['settings-diagnostics', 'Diagnostics']
+] as const;
+
+type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number][0];
+
+function settingsSection(id: SettingsSectionId, className: string, ...children: Array<Node | null>): HTMLElement {
+  const title = SETTINGS_SECTIONS.find(([candidate]) => candidate === id)?.[1];
+  return el('section', { className, attrs: { id, tabindex: '-1' } }, el('h3', { text: title }), ...children);
+}
+
+function renderSectionNav(root: HTMLElement): HTMLElement {
+  const nav = el('nav', { className: 'settings-nav', attrs: { 'aria-label': 'Settings sections' } });
+  for (const [id, title] of SETTINGS_SECTIONS) {
+    const jump = el('button', { className: 'settings-nav__item', text: title, attrs: { type: 'button' } });
+    jump.addEventListener('click', () => {
+      const section = root.querySelector<HTMLElement>(`#${id}`);
+      section?.scrollIntoView?.({ block: 'start' });
+      section?.focus({ preventScroll: true });
+    });
+    append(nav, jump);
+  }
+
+  return nav;
+}
+
+function leadRow(handle: FieldHandle): HTMLElement {
+  handle.row.classList.add('settings-row--lead');
+  return handle.row;
+}
+
+let formSequence = 0;
+
+function renderSettingsForm(
+  settings: SettingsState,
+  // Null when it could not be read; the field is then not offered.
+  startup: StartupState | null,
+  context: ViewContext,
+  output: HTMLElement,
+  initialGate: GameGate,
+  // Called once a save went through, to load what the server now holds.
+  onSaved: () => void
+): SettingsFormHandle {
+  const form = el('form', { className: 'settings-form', attrs: { id: `settings-form-${++formSequence}` } });
+  // The form model validates inline and names each problem; native validation would block the submit with its own bubble.
+  form.noValidate = true;
+  const canWrite = context.csrfToken !== null;
+  const save = el('button', { className: 'button button--primary', text: 'Save settings', attrs: { form: form.id } });
   save.type = 'submit';
-  save.disabled = !context.csrfToken;
+  const unsaved = el('span', { className: 'settings-unsaved', text: 'Unsaved changes', attrs: { role: 'status' } });
+  unsaved.hidden = true;
+  const lockLine = el('p', { className: 'state state--readonly settings-lock', attrs: { role: 'status' } });
+  lockLine.hidden = true;
 
-  append(
-    form,
-    el('section', { className: 'settings-group', attrs: { id: 'settings-server-identity', tabindex: '-1' } },
-      el('h3', { text: 'Server identity' }),
-      field('Server name', serverName),
-      field('Password protected', serverPasswordProtected),
-      field('Password', passwordInputWithToggle(serverPassword)),
-      field('Max players', maxPlayerCount),
-      field('Region', serverRegion),
-      field('Direct port', directConnectionPort)
-    ),
-    el('section', { className: 'settings-group' },
-      el('h3', { text: 'Operations' }),
-      field('SteamCMD path', pathInputWithPicker(steamCmdPath, 'SteamCMD path', 'steamCmdPath', context, output)),
-      field('Steam app id', steamAppId),
-      field('Auto Restart', watchdogEnabled),
-      field('Interval seconds', watchdogInterval)
-    ),
-    el('section', { className: 'settings-group', attrs: { id: 'settings-automation', tabindex: '-1' } },
-      el('h3', { text: 'Scheduled restart' }),
-      field('Enabled', scheduledRestartEnabled),
-      field('Time', scheduledRestartTime),
-      field('Update first', scheduledRestartUpdateFirst),
-      field('Time zone', scheduledRestartTimeZone)
-    ),
-    el('section', { className: 'settings-group' },
-      el('h3', { text: 'Backups' }),
-      field('Directory', pathInputWithPicker(backupDirectory, 'backup directory', 'backupDirectory', context, output)),
-      field('Hourly enabled', hourlyEnabled),
-      field('Hourly minute', hourlyMinute),
-      field('Daily enabled', dailyEnabled),
-      field('Daily time', dailyTime),
-      field('Time zone', backupTimeZone)
-    ),
-    el('div', { className: 'settings-actions' }, save)
-  );
+  const model = createSettingsFormModel(() => {
+    updateSaveState();
+    // A message about the previous save or failure no longer describes the form once it changes.
+    if (output.textContent) {
+      showMessage(output, '');
+    }
+  });
 
-  form.addEventListener('submit', (event) => {
-    event.preventDefault();
-    if (!context.csrfToken) {
+  function updateSaveState(): void {
+    const dirty = model.isDirty();
+    setDirty(form, dirty);
+    unsaved.hidden = !dirty;
+    save.disabled = !canWrite || !dirty;
+  }
+
+  const identity: Array<FieldHandle> = [];
+  const all: Array<FieldHandle> = [];
+  const track = <C extends HTMLInputElement | HTMLSelectElement>(handle: FieldHandle<C>, isIdentity = false): FieldHandle<C> => {
+    all.push(handle);
+    if (isIdentity) {
+      identity.push(handle);
+    }
+
+    return handle;
+  };
+
+  const game = settings.gameServer;
+  const operations = settings.operations;
+  const schedule = operations.scheduledRestart;
+  const backups = settings.backups;
+
+  const serverName = track(model.text({
+    label: 'Server name',
+    value: game.serverName,
+    maxLength: 80,
+    apply: (patch, value) => { patchSection.gameServer(patch).serverName = value; }
+  }), true);
+  const passwordProtected = track(model.checkbox({
+    label: 'Password protected',
+    ariaLabel: 'Server password protected',
+    checked: game.isPasswordProtected,
+    apply: (patch, value) => { patchSection.gameServer(patch).isPasswordProtected = value; }
+  }), true);
+  const password = track(model.text({
+    label: 'Password',
+    ariaLabel: 'Server password',
+    type: 'password',
+    value: game.password ?? '',
+    maxLength: 128,
+    autocomplete: 'new-password',
+    placeholder: game.passwordConfigured ? 'Configured' : '',
+    decorate: passwordInputWithToggle,
+    apply: (patch, value) => { patchSection.gameServer(patch).password = value; }
+  }), true);
+  const maxPlayers = track(model.integer({
+    label: 'Max players',
+    ariaLabel: 'Max player count',
+    value: game.maxPlayerCount || 8,
+    min: 1,
+    max: 128,
+    apply: (patch, value) => { patchSection.gameServer(patch).maxPlayerCount = value; }
+  }), true);
+  const region = track(model.text({
+    label: 'Region',
+    ariaLabel: 'Server region',
+    value: game.region,
+    maxLength: 32,
+    apply: (patch, value) => { patchSection.gameServer(patch).region = value; }
+  }), true);
+  const directPort = track(model.integer({
+    label: 'Direct port',
+    ariaLabel: 'Direct connection port',
+    value: game.directConnectionPort || 7777,
+    min: 1,
+    max: 65535,
+    apply: (patch, value) => { patchSection.gameServer(patch).directConnectionPort = value; }
+  }), true);
+
+  const steamCmdPath = track(model.text({
+    label: 'SteamCMD path',
+    value: operations.steamCmdPath,
+    decorate: (input) => pathInputWithPicker(input, 'SteamCMD path', 'steamCmdPath', context, output),
+    apply: (patch, value) => { patchSection.operations(patch).steamCmdPath = value; }
+  }));
+  const steamAppId = track(model.text({
+    label: 'Steam app id',
+    value: operations.steamAppId,
+    validate: validateSteamAppId,
+    apply: (patch, value) => { patchSection.operations(patch).steamAppId = value; }
+  }));
+  const stopTimeout = track(model.integer({
+    label: 'Stop timeout (seconds)',
+    name: 'Stop timeout',
+    ariaLabel: 'Stop timeout seconds',
+    value: operations.stopTimeoutSeconds,
+    min: 10,
+    max: 600,
+    apply: (patch, value) => { patchSection.operations(patch).stopTimeoutSeconds = value; }
+  }));
+  const watchdogEnabled = track(model.checkbox({
+    label: 'Auto restart',
+    ariaLabel: 'Auto Restart enabled',
+    checked: operations.watchdog.enabled,
+    apply: (patch, value) => { patchSection.watchdog(patch).enabled = value; }
+  }));
+  const watchdogInterval = track(model.integer({
+    label: 'Check interval (seconds)',
+    name: 'Check interval',
+    ariaLabel: 'Auto Restart interval',
+    value: operations.watchdog.intervalSeconds,
+    min: 5,
+    max: 3600,
+    apply: (patch, value) => { patchSection.watchdog(patch).intervalSeconds = value; }
+  }));
+  const watchdogMaxRestarts = track(model.integer({
+    label: 'Max restarts',
+    ariaLabel: 'Auto Restart max restarts',
+    value: operations.watchdog.maxRestarts,
+    min: 1,
+    max: 20,
+    apply: (patch, value) => { patchSection.watchdog(patch).maxRestarts = value; }
+  }));
+  const watchdogWindow = track(model.integer({
+    label: 'Within (minutes)',
+    name: 'Restart window',
+    ariaLabel: 'Auto Restart window minutes',
+    value: operations.watchdog.restartWindowMinutes,
+    min: 1,
+    max: 240,
+    apply: (patch, value) => { patchSection.watchdog(patch).restartWindowMinutes = value; }
+  }));
+
+  const warningBlocker = inGameWarningBlocker(settings.diagnostics.capabilities);
+  const scheduleEnabled = track(model.checkbox({
+    label: 'Enabled',
+    ariaLabel: 'Scheduled restart enabled',
+    checked: schedule.enabled,
+    apply: (patch, value) => { patchSection.scheduledRestart(patch).enabled = value; }
+  }));
+  const scheduleTime = track(model.time({
+    label: 'Time',
+    ariaLabel: 'Scheduled restart time',
+    name: 'Restart time',
+    value: schedule.timeOfDay,
+    apply: (patch, value) => { patchSection.scheduledRestart(patch).timeOfDay = value; }
+  }));
+  const scheduleTimeZone = track(model.select({
+    label: 'Time zone',
+    ariaLabel: 'Scheduled restart time zone',
+    value: schedule.timeZoneId,
+    options: timeZoneOptions(settings, schedule.timeZoneId),
+    apply: (patch, value) => { patchSection.scheduledRestart(patch).timeZoneId = value; }
+  }));
+  const scheduleUpdateFirst = track(model.checkbox({
+    label: 'Update first',
+    ariaLabel: 'Update before scheduled restart',
+    checked: schedule.updateFirst,
+    apply: (patch, value) => { patchSection.scheduledRestart(patch).updateFirst = value; }
+  }));
+  const schedulePolicy = track(model.select({
+    label: 'When players are online',
+    ariaLabel: 'Scheduled restart players online',
+    value: schedule.whenPlayersOnline,
+    options: playerPolicyOptions(warningBlocker !== null),
+    onChange: (value) => syncPolicyFields(value),
+    apply: (patch, value) => {
+      patchSection.scheduledRestart(patch).whenPlayersOnline = value as typeof schedule.whenPlayersOnline;
+    }
+  }));
+  const schedulePostpone = track(model.integer({
+    label: 'Max wait (minutes)',
+    name: 'Max wait',
+    ariaLabel: 'Scheduled restart max wait minutes',
+    value: schedule.maxPostponeMinutes,
+    min: 0,
+    max: 720,
+    apply: (patch, value) => { patchSection.scheduledRestart(patch).maxPostponeMinutes = value; }
+  }));
+  const scheduleWarnings = track(model.minutesList({
+    label: 'Warn at (minutes before)',
+    name: 'Warning minutes',
+    ariaLabel: 'Scheduled restart warning minutes',
+    value: schedule.warningMinutes,
+    min: WARNING_MINUTES_MIN,
+    max: WARNING_MINUTES_MAX,
+    maxCount: WARNING_MINUTES_COUNT,
+    apply: (patch, value) => { patchSection.scheduledRestart(patch).warningMinutes = value; }
+  }));
+
+  // Without a way to message players a "warn" policy cannot warn anyone: the scheduler waits for an empty server
+  // instead, so the wait setting applies and the warning minutes do not.
+  const policyNote = el('p', { className: 'state state--readonly settings-policy-note' });
+  policyNote.hidden = true;
+  schedulePolicy.row.append(policyNote);
+
+  function syncPolicyFields(policy: string): void {
+    const warnsAsWait = warningBlocker !== null && policy === 'WarnThenRestart';
+    schedulePostpone.setHidden(policy !== 'Postpone' && !warnsAsWait);
+    scheduleWarnings.setHidden(policy !== 'WarnThenRestart' || warningBlocker !== null);
+    if (warningBlocker === null) {
+      policyNote.hidden = true;
+      policyNote.textContent = '';
       return;
     }
 
-    const patch: SettingsUpdate = {
-      gameServer: {
-        serverName: serverName.value,
-        isPasswordProtected: serverPasswordProtected.checked,
-        maxPlayerCount: Number(maxPlayerCount.value),
-        region: serverRegion.value,
-        directConnectionPort: Number(directConnectionPort.value)
-      },
-      operations: {
-        steamCmdPath: steamCmdPath.value,
-        steamAppId: steamAppId.value,
-        watchdog: {
-          enabled: watchdogEnabled.checked,
-          intervalSeconds: Number(watchdogInterval.value)
-        },
-        scheduledRestart: {
-          enabled: scheduledRestartEnabled.checked,
-          timeOfDay: scheduledRestartTime.value,
-          timeZoneId: scheduledRestartTimeZone.value,
-          updateFirst: scheduledRestartUpdateFirst.checked
-        }
-      },
-      backups: {
-        directory: backupDirectory.value,
-        hourlyEnabled: hourlyEnabled.checked,
-        hourlyMinute: Number(hourlyMinute.value),
-        dailyEnabled: dailyEnabled.checked,
-        dailyTimeOfDay: dailyTime.value,
-        timeZoneId: backupTimeZone.value
+    policyNote.hidden = false;
+    policyNote.textContent = warnsAsWait
+      ? `${warningBlocker} This schedule behaves as "Wait until empty".`
+      : warningBlocker;
+  }
+
+  const backupDirectory = track(model.text({
+    label: 'Directory',
+    ariaLabel: 'Backup directory',
+    value: backups.directory,
+    decorate: (input) => pathInputWithPicker(input, 'backup directory', 'backupDirectory', context, output),
+    apply: (patch, value) => { patchSection.backups(patch).directory = value; }
+  }));
+  const hourlyEnabled = track(model.checkbox({
+    label: 'Hourly backup',
+    ariaLabel: 'Hourly backup enabled',
+    checked: backups.hourlyEnabled,
+    apply: (patch, value) => { patchSection.backups(patch).hourlyEnabled = value; }
+  }));
+  const hourlyMinute = track(model.integer({
+    label: 'Hourly minute',
+    ariaLabel: 'Hourly backup minute',
+    value: backups.hourlyMinute,
+    min: 0,
+    max: 59,
+    apply: (patch, value) => { patchSection.backups(patch).hourlyMinute = value; }
+  }));
+  const dailyEnabled = track(model.checkbox({
+    label: 'Daily backup',
+    ariaLabel: 'Daily backup enabled',
+    checked: backups.dailyEnabled,
+    apply: (patch, value) => { patchSection.backups(patch).dailyEnabled = value; }
+  }));
+  const dailyTime = track(model.time({
+    label: 'Daily time',
+    ariaLabel: 'Daily backup time',
+    name: 'Daily backup time',
+    value: backups.dailyTimeOfDay,
+    apply: (patch, value) => { patchSection.backups(patch).dailyTimeOfDay = value; }
+  }));
+  const backupTimeZone = track(model.select({
+    label: 'Time zone',
+    ariaLabel: 'Backup time zone',
+    value: backups.timeZoneId,
+    options: timeZoneOptions(settings, backups.timeZoneId),
+    apply: (patch, value) => { patchSection.backups(patch).timeZoneId = value; }
+  }));
+  const hourlyKeep = track(model.integer({
+    label: 'Keep hourly (0 = all)',
+    name: 'Hourly backups kept',
+    ariaLabel: 'Hourly backups kept',
+    value: backups.hourlyKeep,
+    min: 0,
+    max: 1000,
+    apply: (patch, value) => { patchSection.backups(patch).hourlyKeep = value; }
+  }));
+  const dailyKeep = track(model.integer({
+    label: 'Keep daily (0 = all)',
+    name: 'Daily backups kept',
+    ariaLabel: 'Daily backups kept',
+    value: backups.dailyKeep,
+    min: 0,
+    max: 1000,
+    apply: (patch, value) => { patchSection.backups(patch).dailyKeep = value; }
+  }));
+  const safetyKeep = track(model.integer({
+    label: 'Keep safety (0 = all)',
+    name: 'Safety backups kept',
+    ariaLabel: 'Safety backups kept',
+    value: backups.safetyKeep,
+    min: 0,
+    max: 1000,
+    apply: (patch, value) => { patchSection.backups(patch).safetyKeep = value; }
+  }));
+
+  syncPolicyFields(schedule.whenPlayersOnline);
+
+  const alerts = settings.alerts;
+  const alertsEnabled = track(model.checkbox({
+    label: 'Enabled',
+    ariaLabel: 'Alerts enabled',
+    checked: alerts.enabled,
+    apply: (patch, value) => { patchSection.alerts(patch).enabled = value; }
+  }));
+  const webhookUrl = track(model.text({
+    label: 'Webhook URL',
+    type: 'password',
+    value: '',
+    maxLength: 2048,
+    autocomplete: 'off',
+    placeholder: alerts.webhookConfigured ? 'Configured' : '',
+    decorate: (input) => passwordInputWithToggle(input, 'webhook URL'),
+    validate: validateWebhookUrl,
+    apply: (patch, value) => { patchSection.alerts(patch).webhookUrl = value.trim(); }
+  }));
+  // Typing nothing keeps the saved address, so taking it away is its own choice. Alerts cannot stay on without one.
+  const removeWebhook = track(model.checkbox({
+    label: 'Remove saved webhook URL',
+    checked: false,
+    apply: (patch, value) => {
+      const section = patchSection.alerts(patch);
+      if (value && !section.webhookUrl) {
+        section.webhookUrl = '';
+        section.enabled = false;
       }
-    };
-    if (serverPassword.value.length > 0 && patch.gameServer) {
-      patch.gameServer.password = serverPassword.value;
+    }
+  }));
+  removeWebhook.setHidden(!alerts.webhookConfigured);
+  const alertKinds = ALERT_KINDS.map(([key, label]) => track(model.checkbox({
+    label,
+    ariaLabel: `Alert: ${label}`,
+    checked: alerts[key],
+    apply: (patch, value) => { patchSection.alerts(patch)[key] = value; }
+  })));
+  const lowDiskGigabytes = track(model.integer({
+    label: 'Low below (GB free)',
+    name: 'Low disk limit',
+    ariaLabel: 'Low disk limit in gigabytes',
+    value: alerts.lowDiskGigabytes,
+    min: 1,
+    max: 1000,
+    apply: (patch, value) => { patchSection.alerts(patch).lowDiskGigabytes = value; }
+  }));
+  const testAlert = el('button', { className: 'button button--small', text: 'Send test alert', attrs: { type: 'button' } });
+  // The test goes to the saved address, so there has to be one.
+  testAlert.disabled = !canWrite || !alerts.webhookConfigured;
+  testAlert.addEventListener('click', inFlightGuard([testAlert], async () => {
+    showMessage(output, 'Sending test alert...');
+    const result = await sendTestAlert(context.csrfToken as string);
+    showMessage(output, result.message);
+  }, (error) => showMessage(output, readApiFailure(error)?.detail ?? errorMessage(error, 'Test alert failed'), 'alert')));
+
+  const updateChecks = track(model.checkbox({
+    label: 'Check for updates',
+    checked: settings.updates.checkEnabled,
+    apply: (patch, value) => { patchSection.updates(patch).checkEnabled = value; }
+  }));
+  const updateInterval = track(model.integer({
+    label: 'Check every (hours)',
+    name: 'Update check interval',
+    ariaLabel: 'Update check interval hours',
+    value: settings.updates.intervalHours,
+    min: 1,
+    max: 168,
+    apply: (patch, value) => { patchSection.updates(patch).intervalHours = value; }
+  }));
+  // Not part of wrsm.json: Windows holds it, and it has its own request.
+  let startupChange: boolean | null = null;
+  const startAtSignIn = track(model.checkbox({
+    label: 'Start at Windows sign-in',
+    checked: startup?.enabled ?? false,
+    apply: (_patch, value) => { startupChange = value; }
+  }));
+  startAtSignIn.setHidden(!startup?.supported);
+
+  append(
+    form,
+    settingsSection('settings-server-identity', 'settings-group',
+      lockLine,
+      serverName.row,
+      leadRow(passwordProtected),
+      password.row,
+      maxPlayers.row,
+      region.row,
+      directPort.row
+    ),
+    settingsSection('settings-operations', 'settings-group',
+      steamCmdPath.row,
+      steamAppId.row,
+      stopTimeout.row,
+      leadRow(watchdogEnabled),
+      watchdogInterval.row,
+      watchdogMaxRestarts.row,
+      watchdogWindow.row
+    ),
+    settingsSection('settings-automation', 'settings-group',
+      leadRow(scheduleEnabled),
+      scheduleTime.row,
+      scheduleTimeZone.row,
+      scheduleUpdateFirst.row,
+      schedulePolicy.row,
+      schedulePostpone.row,
+      scheduleWarnings.row
+    ),
+    settingsSection('settings-backups', 'settings-group',
+      backupDirectory.row,
+      leadRow(hourlyEnabled),
+      hourlyMinute.row,
+      hourlyKeep.row,
+      leadRow(dailyEnabled),
+      dailyTime.row,
+      dailyKeep.row,
+      backupTimeZone.row,
+      safetyKeep.row
+    ),
+    settingsSection('settings-alerts', 'settings-group',
+      leadRow(alertsEnabled),
+      leadRow(webhookUrl),
+      removeWebhook.row,
+      ...alertKinds.map((handle) => handle.row),
+      lowDiskGigabytes.row,
+      testAlert
+    ),
+    settingsSection('settings-wrsm', 'settings-group',
+      startAtSignIn.row,
+      updateChecks.row,
+      updateInterval.row
+    )
+  );
+  const saveBar = el('div', { className: 'settings-actions' }, save, unsaved, output);
+
+  function applyGate(gate: GameGate): void {
+    lockLine.textContent = gate.message ?? '';
+    lockLine.hidden = !gate.message;
+    for (const handle of identity) {
+      handle.control.disabled = !canWrite || gate.locked;
+    }
+  }
+
+  for (const handle of all) {
+    handle.control.disabled = !canWrite;
+  }
+  applyGate(initialGate);
+  updateSaveState();
+
+  const submit = inFlightGuard([save], async () => {
+    const csrfToken = context.csrfToken;
+    if (!csrfToken || !model.isDirty()) {
+      return;
     }
 
-    inFlightGuard([save], async () => {
-      output.textContent = 'Saving settings...';
-      try {
-        await updateSettings(patch, context.csrfToken as string);
-        output.textContent = 'Settings saved.';
-        context.refresh();
-      } catch (error) {
-        output.textContent = error instanceof Error ? error.message : 'Settings save failed';
+    const invalid = model.validate();
+    if (invalid) {
+      showMessage(output, 'Fix the highlighted fields.', 'alert');
+      invalid.focus();
+      return;
+    }
+
+    showMessage(output, 'Saving settings...');
+    try {
+      startupChange = null;
+      const patch = model.buildPatch();
+      if (Object.keys(patch).length > 0) {
+        await updateSettings(patch, csrfToken);
       }
-    })();
+      if (startupChange !== null) {
+        await setStartup(startupChange, csrfToken);
+      }
+      showMessage(output, 'Settings saved.');
+      onSaved();
+    } catch (error) {
+      const failure = readApiFailure(error);
+      showMessage(output, failure?.detail ?? errorMessage(error, 'Settings save failed'), 'alert');
+    }
+  }, undefined, updateSaveState);
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    submit();
   });
 
-  return form;
+  return { element: form, saveBar, applyGate };
+}
+
+function diagnosticsDownload(output: HTMLElement): HTMLButtonElement {
+  const download = el('button', { className: 'button button--small', text: 'Download diagnostics', attrs: { type: 'button' } });
+  download.addEventListener('click', inFlightGuard([download], async () => {
+    showMessage(output, 'Collecting diagnostics...');
+    const bundle = await getDiagnosticsBundle();
+    saveBlob(bundle.content, bundle.fileName);
+    showMessage(output, `${bundle.fileName} downloaded.`);
+  }, (error) => showMessage(output, errorMessage(error, 'Diagnostics download failed'), 'alert')));
+  return download;
 }
 
 export async function renderSettingsView(context: ViewContext): Promise<HTMLElement> {
   const root = workspace('Settings');
   const output = el('p', { className: 'action-output', attrs: { role: 'status' } });
+  let form: SettingsFormHandle | null = null;
+  let refreshToken = 0;
+  let gateToken = 0;
 
-  async function refreshSettings(): Promise<void> {
-    try {
-      const settings = await getSettings();
-      const children = [
-        readOnlyNotice(context.csrfToken, 'Write access is not available for settings.'),
-        renderReadOnlySummary(settings),
-        renderSettingsForm(settings, context, output),
-        output,
-        el('h3', { text: 'Diagnostics' }),
-        renderCapabilities(settings.diagnostics.capabilities)
-      ].filter((child): child is HTMLElement => child !== null);
-      root.replaceChildren(...children);
-    } catch (error) {
-      root.replaceChildren(errorState(error instanceof Error ? error.message : 'Settings unavailable'));
+  // The game can start or stop while this view sits cached, so the identity lock is re-read whenever it is shown again.
+  async function refreshGate(): Promise<void> {
+    const token = ++gateToken;
+    const gate = await readGameGate(IDENTITY_SUBJECT);
+    if (token === gateToken) {
+      form?.applyGate(gate);
     }
   }
 
-  root.addEventListener('wrsm:view-refresh', () => {
+  async function refreshSettings(): Promise<void> {
+    const token = ++refreshToken;
+    try {
+      const [settings, gate, startup] = await Promise.all([
+        getSettings(),
+        readGameGate(IDENTITY_SUBJECT),
+        getStartup().catch(() => null)
+      ]);
+      if (token !== refreshToken) {
+        return;
+      }
+
+      form = renderSettingsForm(settings, startup, context, output, gate, () => context.refresh(root));
+      const children = [
+        readOnlyNotice(context.csrfToken, 'Write access is not available for settings.'),
+        el(
+          'div',
+          { className: 'settings-layout' },
+          renderSectionNav(root),
+          el(
+            'div',
+            { className: 'settings-content' },
+            renderReadOnlySummary(settings),
+            form.element,
+            settingsSection('settings-diagnostics', 'settings-diagnostics', diagnosticsDownload(output)),
+            renderCapabilities(settings.diagnostics.capabilities)
+          )
+        ),
+        form.saveBar
+      ].filter((child): child is HTMLElement => child !== null);
+      root.replaceChildren(...children);
+      // The shell draws icons when it mounts a view; a form that was rebuilt afterwards has to ask.
+      root.dispatchEvent(new CustomEvent('wrsm:icons-needed', { bubbles: true }));
+    } catch (error) {
+      if (token === refreshToken) {
+        form = null;
+        root.replaceChildren(errorState(errorMessage(error, 'Settings unavailable')));
+      }
+    }
+  }
+
+  // A refresh the form did not ask for (its own save does) does not rebuild it while it holds unsaved edits.
+  root.addEventListener('wrsm:view-refresh', (event) => {
+    if (mayRebuildOnRefresh(event, root)) {
+      void refreshSettings();
+    }
+  });
+  // Settings change elsewhere while the view sits cached; an untouched form is reloaded when it is shown again.
+  root.addEventListener('wrsm:view-resume', () => {
+    if (form && hasUnsavedEdits(root)) {
+      void refreshGate();
+      return;
+    }
+
     void refreshSettings();
   });
 

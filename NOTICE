@@ -1,0 +1,22 @@
+WRSM - Windrose Server Manager
+Copyright 2026 El-Gato-Labs and the WRSM contributors
+https://github.com/El-Gato-Labs/Windrose-Server-Manager-WRSM
+
+This product includes software from the WRSM project.
+
+Anyone who redistributes WRSM, or a work based on it, must include this notice
+as described in section 4 of the Apache License, Version 2.0.
+
+Map artwork
+-----------
+The map, ship, and resource icons in web/public/icons/windrose were created
+for WRSM.
+
+WRSM is a community project. It is not affiliated with or endorsed by the
+developers or publishers of Windrose.
+
+Lucide icons
+------------
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part
+of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
+Contributors 2022. Used under the ISC License: https://lucide.dev/license

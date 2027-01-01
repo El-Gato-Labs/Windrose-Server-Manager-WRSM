@@ -458,7 +458,7 @@ export const RESOURCE_CATALOG: ResourceCatalogEntry[] = [
   {
     "id": "did-resource-navigation-instruments-t04",
     "name": "Navigational Instruments",
-    "icon": "/icons/CommonElements/Assets/Decoration/T_Decoration_Compass.webp"
+    "icon": "/icons/Map/T_IconPOI_Star.png"
   },
   {
     "id": "did-resource-peanut-t02",

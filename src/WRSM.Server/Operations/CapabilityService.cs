@@ -1,22 +1,30 @@
 using WRSM.Server.Config;
+using WRSM.Server.WindrosePlus;
 
 namespace WRSM.Server.Operations;
 
 public sealed class CapabilityService
 {
-    private readonly WrsmConfig _config;
+    public const string AnnounceCapability = "players.announce";
 
-    public CapabilityService(WrsmConfig config)
+    private readonly WrsmConfig _config;
+    private readonly IWindrosePlusCommandCatalog _catalog;
+
+    public CapabilityService(WrsmConfig config, IWindrosePlusCommandCatalog catalog)
     {
         _config = config;
+        _catalog = catalog;
     }
 
-    public IReadOnlyList<Capability> GetCapabilities()
+    public async Task<IReadOnlyList<Capability>> GetCapabilitiesAsync(CancellationToken cancellationToken)
     {
         var gameLauncherAvailable = File.Exists(_config.Operations.GameLauncher);
         var steamCmdAvailable = string.IsNullOrWhiteSpace(_config.Operations.SteamCmdPath) ||
             File.Exists(_config.Operations.SteamCmdPath);
         var windrosePlusAvailable = !string.IsNullOrWhiteSpace(_config.WindrosePlus.BaseUrl);
+        var announce = windrosePlusAvailable
+            ? await _catalog.GetBroadcastAsync(cancellationToken)
+            : null;
 
         return new[]
         {
@@ -27,6 +35,9 @@ public sealed class CapabilityService
             CreateWindrosePlus("players.inspect.position", windrosePlusAvailable, "WindrosePlus RCON", "wp.pos"),
             CreateWindrosePlus("players.inspect.health", windrosePlusAvailable, "WindrosePlus RCON", "wp.health"),
             CreateWindrosePlus("players.speed.set", windrosePlusAvailable, "WindrosePlus RCON", "wp.speed"),
+            announce is null
+                ? Create(AnnounceCapability, false, "WindrosePlus RCON", "WindrosePlus unavailable")
+                : Create(AnnounceCapability, announce.Available, "WindrosePlus RCON", announce.Reason),
             CreateWindrosePlus("map.read", windrosePlusAvailable, "WindrosePlus API", "/api/livemap"),
             CreateWindrosePlus("map.generate", windrosePlusAvailable, "WindrosePlus RCON", "wp.mapgen"),
             Create("logs.audit.read", true, "WRSM", "Configured"),

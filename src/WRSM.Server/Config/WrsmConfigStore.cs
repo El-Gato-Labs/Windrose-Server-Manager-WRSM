@@ -18,6 +18,7 @@ public class WrsmConfigStore
     };
 
     private readonly string _path;
+    private readonly SemaphoreSlim _saveLock = new(1, 1);
 
     public WrsmConfigStore(string path)
     {
@@ -54,13 +55,37 @@ public class WrsmConfigStore
             Directory.CreateDirectory(directory);
         }
 
-        var tempPath = _path + ".tmp";
-        await using (var stream = File.Create(tempPath))
+        // Settings, server switches and the watchdog toggle can save concurrently; serialize them and give each
+        // write its own temp file so two saves never interleave into one file.
+        await _saveLock.WaitAsync(cancellationToken);
+        var tempPath = $"{_path}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            await JsonSerializer.SerializeAsync(stream, config, JsonOptions, cancellationToken);
-        }
+            await using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await JsonSerializer.SerializeAsync(stream, config, JsonOptions, cancellationToken);
+                stream.Flush(flushToDisk: true);
+            }
 
-        File.Move(tempPath, _path, overwrite: true);
+            File.Move(tempPath, _path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+
+            _saveLock.Release();
+        }
+    }
+
+    public static T Clone<T>(T value)
+        where T : class
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions);
+        return JsonSerializer.Deserialize<T>(json, JsonOptions)
+            ?? throw new InvalidOperationException($"Could not clone {typeof(T).Name}.");
     }
 
     private static WrsmConfig EnsureDefaults(WrsmConfig config)
@@ -68,10 +93,14 @@ public class WrsmConfigStore
         config.Server ??= new WrsmServerConfig();
         config.Auth ??= new WrsmAuthConfig();
         config.WindrosePlus ??= new WindrosePlusConfig();
+        config.WindroseCompanion ??= new WindroseCompanionConfig();
+        config.LiveMapRelay ??= new WrsmLiveMapRelayConfig();
         config.Operations ??= new WrsmOperationsConfig();
         config.Operations.Watchdog ??= new WrsmWatchdogConfig();
         config.Operations.ScheduledRestart ??= new WrsmScheduledRestartConfig();
         config.Backups ??= new WrsmBackupsConfig();
+        config.Alerts ??= new WrsmAlertsConfig();
+        config.Updates ??= new WrsmUpdatesConfig();
         if (!config.Auth.Enabled)
         {
             config.Auth.FirstRunPassword = null;
@@ -90,6 +119,7 @@ public class WrsmConfigStore
             server.InstallDir = NormalizePath(server.InstallDir);
             server.GameLauncher = NormalizeGameLauncher(server.InstallDir, server.GameLauncher);
             server.WindrosePlusLauncher = NormalizePath(server.WindrosePlusLauncher);
+            RefreshWindrosePlusLauncher(server);
             if (string.IsNullOrWhiteSpace(server.Id))
             {
                 server.Id = CreateServerId(server.InstallDir);
@@ -122,7 +152,7 @@ public class WrsmConfigStore
     public static WrsmManagedServerConfig CreateManagedServerFromActiveConfig(WrsmConfig config)
     {
         var installDir = NormalizePath(config.Operations.GameDirectory);
-        return new WrsmManagedServerConfig
+        var server = new WrsmManagedServerConfig
         {
             Id = CreateServerId(installDir),
             Name = DefaultServerName(installDir),
@@ -132,6 +162,81 @@ public class WrsmConfigStore
             WindrosePlusBaseUrl = config.WindrosePlus.BaseUrl,
             RconPassword = config.WindrosePlus.RconPassword
         };
+        RefreshWindrosePlusLauncher(server);
+        return server;
+    }
+
+    // The WindrosePlus dashboard launcher found in an install, or "" when there is none. The launcher WindrosePlus's own
+    // installer generates comes first; the other two are the spellings earlier WRSM installers configured, the in-install
+    // windrose_plus layout ahead of a separate WindrosePlus folder.
+    public static string GuessWindrosePlusLauncher(string installDir)
+    {
+        if (string.IsNullOrWhiteSpace(installDir))
+        {
+            return "";
+        }
+
+        var candidates = new[]
+        {
+            Path.Combine(installDir, "windrose_plus", "start_dashboard.bat"),
+            Path.Combine(installDir, "windrose_plus", "server", "start_windrose_plus.bat"),
+            Path.Combine(installDir, "WindrosePlus", "start_windrose_plus.bat")
+        };
+
+        return candidates.FirstOrDefault(File.Exists) ?? "";
+    }
+
+    // WindrosePlus is often installed after the server was registered, so a launcher that is blank, or whose file is
+    // gone, is looked for again. A launcher that exists is never replaced, and a missing one is kept when nothing is
+    // found (its drive may only be offline). Returns true when the launcher changed.
+    public static bool RefreshWindrosePlusLauncher(WrsmManagedServerConfig server)
+    {
+        if (!NeedsWindrosePlusLauncher(server.WindrosePlusLauncher))
+        {
+            return false;
+        }
+
+        var guessed = GuessWindrosePlusLauncher(server.InstallDir);
+        if (string.IsNullOrWhiteSpace(guessed) ||
+            string.Equals(guessed, server.WindrosePlusLauncher, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        server.WindrosePlusLauncher = guessed;
+        return true;
+    }
+
+    // The same, for the live configuration just before the dashboard is started: the active server's launcher and its
+    // registered entry are updated in memory. Returns true when the launcher changed.
+    public static bool RefreshActiveWindrosePlusLauncher(WrsmConfig config)
+    {
+        if (!NeedsWindrosePlusLauncher(config.Operations.WindrosePlusLauncher))
+        {
+            return false;
+        }
+
+        var guessed = GuessWindrosePlusLauncher(config.Operations.GameDirectory);
+        if (string.IsNullOrWhiteSpace(guessed) ||
+            string.Equals(guessed, config.Operations.WindrosePlusLauncher, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        config.Operations.WindrosePlusLauncher = guessed;
+        var active = config.Servers?.FirstOrDefault(server =>
+            string.Equals(server.Id, config.ActiveServerId, StringComparison.Ordinal));
+        if (active is not null && NeedsWindrosePlusLauncher(active.WindrosePlusLauncher))
+        {
+            active.WindrosePlusLauncher = guessed;
+        }
+
+        return true;
+    }
+
+    private static bool NeedsWindrosePlusLauncher(string? launcher)
+    {
+        return string.IsNullOrWhiteSpace(launcher) || !File.Exists(launcher);
     }
 
     public static void SyncActiveServerToLegacyConfig(WrsmConfig config, WrsmManagedServerConfig server)
@@ -141,16 +246,11 @@ public class WrsmConfigStore
             config.Operations.GameDirectory = server.InstallDir;
         }
 
-        if (!string.IsNullOrWhiteSpace(server.GameLauncher))
-        {
-            server.GameLauncher = NormalizeGameLauncher(server.InstallDir, server.GameLauncher);
-            config.Operations.GameLauncher = server.GameLauncher;
-        }
-
-        if (!string.IsNullOrWhiteSpace(server.WindrosePlusLauncher))
-        {
-            config.Operations.WindrosePlusLauncher = server.WindrosePlusLauncher;
-        }
+        // Launchers always follow the selected server: keeping the previous server's value would point
+        // start/stop and process ownership at another install.
+        server.GameLauncher = NormalizeGameLauncher(server.InstallDir, server.GameLauncher);
+        config.Operations.GameLauncher = server.GameLauncher;
+        config.Operations.WindrosePlusLauncher = server.WindrosePlusLauncher;
 
         if (!string.IsNullOrWhiteSpace(server.WindrosePlusBaseUrl))
         {

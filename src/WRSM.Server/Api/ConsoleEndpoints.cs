@@ -15,7 +15,7 @@ public static class ConsoleEndpoints
             WrsmConfig config,
             SessionStore sessions,
             CsrfService csrf,
-            IWindrosePlusClient windrose,
+            IWindrosePlusCommandCatalog catalog,
             CancellationToken ct) =>
         {
             if (!AuthGuards.TryRequireSession(http, config, sessions, csrf, out _, out _))
@@ -23,23 +23,17 @@ public static class ConsoleEndpoints
                 return Results.Unauthorized();
             }
 
-            try
+            // An empty list is only ever WindrosePlus saying it has no commands; a list that could not be read is an
+            // error, so the console never shows "no commands" for a dashboard that was merely too busy to answer.
+            var read = await catalog.ReadCommandsAsync(ct);
+            if (read.FailureReason is not null && read.Commands.Count == 0)
             {
-                var commands = await WindrosePlusTimeout.RunAsync(
-                    windrose.GetCommandsAsync,
-                    ct,
-                    WindrosePlusTimeout.OptionalReadTimeout(config));
-                var filtered = FilterWindrosePlusCommands(commands);
-                if (filtered.Count > 0)
-                {
-                    return Results.Ok(filtered);
-                }
-            }
-            catch (Exception ex) when (WindrosePlusReadFailure.IsDependencyFailure(ex))
-            {
+                return Results.Json(
+                    new { error = WindrosePlusCommandCatalog.CommandListUnavailablePrefix + read.FailureReason },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
             }
 
-            return Results.Ok(await ReadCommandsFromHelpAsync(windrose, config, ct));
+            return Results.Ok(read.Commands);
         });
 
         app.MapPost("/api/v1/console/rcon", async (
@@ -113,95 +107,9 @@ public static class ConsoleEndpoints
             : $"RCON request failed: {exception.Message}";
     }
 
-    private static IReadOnlyList<WindroseCommand> FilterWindrosePlusCommands(IReadOnlyList<WindroseCommand> commands)
-    {
-        return commands
-            .Where(command => IsWindrosePlusCommand(command.Name))
-            .OrderBy(command => command.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-    }
-
-    private static async Task<IReadOnlyList<WindroseCommand>> ReadCommandsFromHelpAsync(
-        IWindrosePlusClient windrose,
-        WrsmConfig config,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            var result = await WindrosePlusTimeout.RunAsync(
-                innerCt => windrose.SendRconAsync("wp.help", innerCt),
-                cancellationToken,
-                WindrosePlusTimeout.OptionalReadTimeout(config));
-            return result.Success
-                ? ParseWindrosePlusHelp(result.Message)
-                : Array.Empty<WindroseCommand>();
-        }
-        catch (Exception ex) when (WindrosePlusReadFailure.IsDependencyFailure(ex))
-        {
-            return Array.Empty<WindroseCommand>();
-        }
-    }
-
-    private static IReadOnlyList<WindroseCommand> ParseWindrosePlusHelp(string? helpText)
-    {
-        if (string.IsNullOrWhiteSpace(helpText))
-        {
-            return Array.Empty<WindroseCommand>();
-        }
-
-        var commands = new List<WindroseCommand>();
-        var category = "";
-        foreach (var rawLine in helpText.Split('\n', StringSplitOptions.TrimEntries))
-        {
-            var line = rawLine.Trim();
-            if (line.Length == 0)
-            {
-                continue;
-            }
-
-            if (line.StartsWith("[", StringComparison.Ordinal) &&
-                line.EndsWith("]", StringComparison.Ordinal) &&
-                line.Length > 2)
-            {
-                category = line[1..^1];
-                continue;
-            }
-
-            if (!line.StartsWith("wp.", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var parts = line.Split(" - ", 2, StringSplitOptions.TrimEntries);
-            var usage = parts[0];
-            var name = usage.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault();
-            if (!IsWindrosePlusCommand(name))
-            {
-                continue;
-            }
-
-            commands.Add(new WindroseCommand(
-                name!,
-                usage,
-                parts.Length == 2 ? parts[1] : "",
-                category));
-        }
-
-        return commands
-            .GroupBy(command => command.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .ToArray();
-    }
-
     private static bool IsWindrosePlusCommand(string? command)
     {
-        if (string.IsNullOrWhiteSpace(command))
-        {
-            return false;
-        }
-
-        var trimmed = command.TrimStart();
-        return trimmed.StartsWith("wp.", StringComparison.OrdinalIgnoreCase);
+        return WindrosePlusCommandCatalog.IsWindrosePlusCommand(command);
     }
 }
 

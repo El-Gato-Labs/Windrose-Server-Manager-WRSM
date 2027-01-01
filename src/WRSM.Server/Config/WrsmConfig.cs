@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace WRSM.Server.Config;
 
 public sealed class WrsmConfig
@@ -9,6 +11,8 @@ public sealed class WrsmConfig
     public WrsmLiveMapRelayConfig LiveMapRelay { get; set; } = new();
     public WrsmOperationsConfig Operations { get; set; } = new();
     public WrsmBackupsConfig Backups { get; set; } = new();
+    public WrsmAlertsConfig Alerts { get; set; } = new();
+    public WrsmUpdatesConfig Updates { get; set; } = new();
     public List<WrsmManagedServerConfig> Servers { get; set; } = [];
     public string ActiveServerId { get; set; } = "";
     public bool AutoStartServerOnAppLaunch { get; set; }
@@ -58,6 +62,7 @@ public sealed class WrsmOperationsConfig
     public string SteamAppId { get; set; } = "4129620";
     public string[] GameProcessNames { get; set; } = ["WindroseServer", "WindroseServer-Win64-Shipping"];
     public string[] WindrosePlusProcessNames { get; set; } = [];
+    public int StopTimeoutSeconds { get; set; } = 90;
     public WrsmWatchdogConfig Watchdog { get; set; } = new();
     public WrsmScheduledRestartConfig ScheduledRestart { get; set; } = new();
 }
@@ -66,15 +71,28 @@ public sealed class WrsmWatchdogConfig
 {
     public bool Enabled { get; set; } = true;
     public int IntervalSeconds { get; set; } = 15;
+    public int MaxRestarts { get; set; } = 3;
+    public int RestartWindowMinutes { get; set; } = 10;
     public bool RegisterHostedService { get; set; } = true;
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<ScheduledRestartPlayerPolicy>))]
+public enum ScheduledRestartPlayerPolicy
+{
+    Postpone,
+    WarnThenRestart,
+    Force
 }
 
 public sealed class WrsmScheduledRestartConfig
 {
-    public bool Enabled { get; set; } = true;
+    public bool Enabled { get; set; }
     public string TimeOfDay { get; set; } = "04:30";
-    public string TimeZoneId { get; set; } = "Eastern Standard Time";
+    public string TimeZoneId { get; set; } = "";
     public bool UpdateFirst { get; set; } = true;
+    public ScheduledRestartPlayerPolicy WhenPlayersOnline { get; set; } = ScheduledRestartPlayerPolicy.Postpone;
+    public int MaxPostponeMinutes { get; set; } = 60;
+    public int[] WarningMinutes { get; set; } = [10, 5, 1];
     public string Actor { get; set; } = "scheduler";
     public bool RegisterHostedService { get; set; } = true;
 }
@@ -82,15 +100,15 @@ public sealed class WrsmScheduledRestartConfig
 public sealed class WrsmBackupsConfig
 {
     public string Directory { get; set; } = "";
-    public string ScriptPath { get; set; } = "";
-    public string DailyTaskName { get; set; } = "Windrose Backup Daily";
-    public string HourlyTaskName { get; set; } = "Windrose Backup Hourly";
     public bool RegisterHostedService { get; set; } = true;
     public bool HourlyEnabled { get; set; } = true;
     public bool DailyEnabled { get; set; } = true;
     public int HourlyMinute { get; set; } = 0;
     public string DailyTimeOfDay { get; set; } = "04:10";
-    public string TimeZoneId { get; set; } = "Eastern Standard Time";
+    public string TimeZoneId { get; set; } = "";
+    public int HourlyKeep { get; set; } = 24;
+    public int DailyKeep { get; set; } = 14;
+    public int SafetyKeep { get; set; } = 10;
     public string Actor { get; set; } = "scheduler";
 
     public string GetEffectiveDirectory()
@@ -105,6 +123,28 @@ public sealed class WrsmBackupsConfig
             "WRSM",
             "backups");
     }
+}
+
+// Outbound alerts to one Discord, Slack or plain JSON webhook. The URL is a secret: it is never returned by the API.
+public sealed class WrsmAlertsConfig
+{
+    public bool Enabled { get; set; }
+    public string WebhookUrl { get; set; } = "";
+    public bool ServerDown { get; set; } = true;
+    public bool OperationFailed { get; set; } = true;
+    public bool BackupFailed { get; set; } = true;
+    public bool LowDisk { get; set; } = true;
+    public bool UpdateAvailable { get; set; } = true;
+    public bool PlayerActivity { get; set; }
+    public int LowDiskGigabytes { get; set; } = 10;
+    public bool RegisterHostedService { get; set; } = true;
+}
+
+public sealed class WrsmUpdatesConfig
+{
+    public bool CheckEnabled { get; set; } = true;
+    public int IntervalHours { get; set; } = 6;
+    public bool RegisterHostedService { get; set; } = true;
 }
 
 public sealed class WrsmManagedServerConfig

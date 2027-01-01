@@ -6,6 +6,8 @@ namespace WRSM.Server.WindrosePlus;
 
 public sealed class WindrosePlusClient : IWindrosePlusClient
 {
+    private const int MaxErrorBodyLength = 16 * 1024;
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly HttpClient _http;
@@ -25,7 +27,7 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
     public async Task<WindrosePlusHealth> GetHealthAsync(CancellationToken cancellationToken = default)
     {
         using var responseMessage = await SendAsync(HttpMethod.Get, "/api/health", content: null, cancellationToken);
-        responseMessage.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync(responseMessage, cancellationToken);
         var response = await responseMessage.Content.ReadFromJsonAsync<WindrosePlusHealth>(cancellationToken: cancellationToken);
         return response ?? new WindrosePlusHealth("unknown", "");
     }
@@ -33,7 +35,13 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
     public async Task<WindroseStatus> GetStatusAsync(CancellationToken cancellationToken = default)
     {
         using var responseMessage = await SendAuthenticatedAsync(HttpMethod.Get, "/api/status", contentFactory: null, cancellationToken);
-        responseMessage.EnsureSuccessStatusCode();
+        if (responseMessage.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+        {
+            // 1.3+ answers 503 {error} while the status file is missing; 1.1.6 answered 200 with the same body.
+            return new WindroseStatus("", "", Array.Empty<WindrosePlayer>(), new Dictionary<string, decimal>());
+        }
+
+        await EnsureSuccessAsync(responseMessage, cancellationToken);
         var response = await responseMessage.Content.ReadFromJsonAsync<WindroseStatus>(cancellationToken: cancellationToken);
         return response ?? new WindroseStatus("", "", Array.Empty<WindrosePlayer>(), new Dictionary<string, decimal>());
     }
@@ -56,13 +64,19 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
 
     public async Task<WindroseMapInfo> GetMapInfoAsync(CancellationToken cancellationToken = default)
     {
-        var response = await GetAuthenticatedJsonAsync<WindroseMapInfo>("/api/mapinfo", cancellationToken);
-        return response ?? new WindroseMapInfo(false, null, null);
+        var read = await GetAuthenticatedJsonOrNotReadyAsync<WindroseMapInfo>("/api/mapinfo", cancellationToken);
+        if (read.NotReady is { } notReady)
+        {
+            return new WindroseMapInfo(false, notReady.Error, notReady.Detail);
+        }
+
+        return read.Value ?? new WindroseMapInfo(false, null, null);
     }
 
     public async Task<WindroseLiveMap> GetLiveMapAsync(CancellationToken cancellationToken = default)
     {
-        var response = await GetAuthenticatedJsonAsync<WindroseLiveMap>("/api/livemap", cancellationToken);
+        var read = await GetAuthenticatedJsonOrNotReadyAsync<WindroseLiveMap>("/api/livemap", cancellationToken);
+        var response = read.Value;
         if (response is null)
         {
             return new WindroseLiveMap(Array.Empty<WindrosePlayer>());
@@ -87,7 +101,7 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
             return null;
         }
 
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync(response, cancellationToken);
         var contentType = response.Content.Headers.ContentType?.MediaType ?? "image/png";
         return new WindroseMapTile(await response.Content.ReadAsByteArrayAsync(cancellationToken), contentType);
     }
@@ -125,7 +139,9 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
                 return new RconResult(false, "WindrosePlus authentication failed.");
             }
 
-            return new RconResult(false, response.ReasonPhrase ?? "WindrosePlus request failed");
+            // 1.3+ answers 504 {status:"error", message} when the in-game worker does not respond: the body says why.
+            var failure = await ReadErrorBodyAsync(response, cancellationToken);
+            return new RconResult(false, failure?.Error ?? response.ReasonPhrase ?? "WindrosePlus request failed");
         }
 
         var body = await response.Content.ReadFromJsonAsync<RconResponse>(cancellationToken: cancellationToken);
@@ -171,8 +187,79 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
     private async Task<T?> GetAuthenticatedJsonAsync<T>(string path, CancellationToken cancellationToken)
     {
         using var responseMessage = await SendAuthenticatedAsync(HttpMethod.Get, path, contentFactory: null, cancellationToken);
-        responseMessage.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync(responseMessage, cancellationToken);
         return await responseMessage.Content.ReadFromJsonAsync<T>(cancellationToken: cancellationToken);
+    }
+
+    // For endpoints whose data may simply not exist yet. 1.3+ answers 503 {error} then; 1.1.6 answered 200 with the
+    // same body. Both mean "not ready", which is reported as such, never as a failed request.
+    private async Task<(T? Value, WindroseNotReady? NotReady)> GetAuthenticatedJsonOrNotReadyAsync<T>(
+        string path,
+        CancellationToken cancellationToken)
+    {
+        using var responseMessage = await SendAuthenticatedAsync(HttpMethod.Get, path, contentFactory: null, cancellationToken);
+        if (responseMessage.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable)
+        {
+            var body = await ReadErrorBodyAsync(responseMessage, cancellationToken);
+            return (default, new WindroseNotReady(body?.Error ?? "WindrosePlus data is not ready.", body?.Detail));
+        }
+
+        await EnsureSuccessAsync(responseMessage, cancellationToken);
+        return (await responseMessage.Content.ReadFromJsonAsync<T>(cancellationToken: cancellationToken), null);
+    }
+
+    // Like EnsureSuccessStatusCode, but the failure carries the error WindrosePlus put in the response body.
+    private static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        var body = await ReadErrorBodyAsync(response, cancellationToken);
+        var code = (int)response.StatusCode;
+        var message = body?.Error is { Length: > 0 } error
+            ? $"WindrosePlus returned {code}: {error}"
+            : $"WindrosePlus returned {code} ({response.ReasonPhrase ?? response.StatusCode.ToString()}).";
+        throw new HttpRequestException(message, null, response.StatusCode);
+    }
+
+    // The "error" (or, for RCON, "message") text of a JSON error body, plus its optional "generation" detail.
+    // Anything that is not a small JSON object yields null.
+    private static async Task<ErrorBody?> ReadErrorBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var text = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(text) || text.Length > MaxErrorBodyLength)
+            {
+                return null;
+            }
+
+            using var document = JsonDocument.Parse(text);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            var error = ReadStringProperty(root, "error") ?? ReadStringProperty(root, "message");
+            object? detail = root.TryGetProperty("generation", out var generation) && generation.ValueKind != JsonValueKind.Null
+                ? generation.Clone()
+                : null;
+            return error is null && detail is null ? null : new ErrorBody(error?.Trim(), detail);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ReadStringProperty(JsonElement element, string name)
+    {
+        return element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
     }
 
     private async Task<IReadOnlyList<T>> GetAuthenticatedListAsync<T>(
@@ -181,7 +268,7 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
         CancellationToken cancellationToken)
     {
         using var responseMessage = await SendAuthenticatedAsync(HttpMethod.Get, path, contentFactory: null, cancellationToken);
-        responseMessage.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync(responseMessage, cancellationToken);
         await using var stream = await responseMessage.Content.ReadAsStreamAsync(cancellationToken);
         using var body = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
         var root = body.RootElement;
@@ -292,4 +379,8 @@ public sealed class WindrosePlusClient : IWindrosePlusClient
     }
 
     private sealed record RconResponse(string Status, string Message);
+
+    private sealed record ErrorBody(string? Error, object? Detail);
+
+    private sealed record WindroseNotReady(string Error, object? Detail);
 }

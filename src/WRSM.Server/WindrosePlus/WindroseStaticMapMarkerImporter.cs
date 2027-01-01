@@ -13,13 +13,32 @@ public interface IWindroseStaticMapMarkerImporter
 
 public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerImporter
 {
-    private static readonly byte[] WorldLocationToken = Encoding.ASCII.GetBytes("WorldLocation");
-    private const string StaticMarkerClassifierVersion = "static-marker-classifier-v10";
-    private const int ScenarioTagFocusedWindowChars = 900;
-    private const int ForwardRecordWindowChars = 3600;
-    private static readonly Regex ScenarioTagRegex = new(
-        @"Scenario\.(?:Chest|TreasureMap)\.[A-Za-z0-9_.]+",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private const string StaticMarkerClassifierVersion = "static-marker-classifier-v11";
+    private const byte BsonText = 0x02;
+    private const byte BsonObject = 0x03;
+    private const string PersonalChestTagPrefix = "Scenario.Chest.Personal.";
+
+    // Loot left behind by a sunken ship or a dead player. It is gone once collected and does not mark a place.
+    private static readonly string[] TemporaryContainers =
+    [
+        "BP_PosthumousContainer",
+        "BP_ShipDropContainer",
+        "BP_AIShipLootPickup"
+    ];
+
+    // Places whose chests carry a quest tag instead of a place tag are told apart by the loot table folder.
+    private static readonly IReadOnlyDictionary<string, string> LocationByLootFolder =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["CoastBigBattleRuins"] = "Big Battle Ruin",
+            ["CoastCampShelf"] = "Shelf Camp",
+            ["HighlandsCampsBig"] = "Highlands Blackbeard Camp",
+            ["HighlandsCampsRocky"] = "Highlands Blackbeard Camp",
+            ["HighlandsCampsSmall"] = "Highlands Blackbeard Camp",
+            ["HighlandsDungeons"] = "Highlands Dungeon",
+            ["HighlandsFirebowl"] = "Highlands Fire Bowl Ruins"
+        };
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan MemoryCacheProbeInterval = TimeSpan.FromSeconds(30);
 
@@ -138,8 +157,11 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
             return false;
         }
 
-        return worldDirectory is null ||
-            string.Equals(
+        // Without a folder the cache can only vouch for a world that is named by id. A blank id says nothing about which
+        // world the cache was built from, so it must not be served once the world can no longer be pinned down.
+        return worldDirectory is null
+            ? !string.IsNullOrWhiteSpace(worldIslandId)
+            : string.Equals(
                 NormalizePath(cache.WorldDirectory),
                 NormalizePath(worldDirectory),
                 StringComparison.OrdinalIgnoreCase);
@@ -198,84 +220,17 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
                 : null;
     }
 
+    // The live world folder under the shared locator rules: never a *_Backups copy or a stale legacy engine folder, and no
+    // guessing when the id is blank and several worlds exist. Null means the markers cannot be attributed to a world.
     private static string? ResolveWorldDirectory(string gameDirectory, string worldIslandId)
     {
-        var saveProfiles = Path.Combine(gameDirectory, "R5", "Saved", "SaveProfiles");
-        if (!Directory.Exists(saveProfiles))
-        {
-            return null;
-        }
-
         try
         {
-            var candidates = !string.IsNullOrWhiteSpace(worldIslandId)
-                ? Directory
-                    .EnumerateDirectories(saveProfiles, worldIslandId, SearchOption.AllDirectories)
-                    .Where(IsWorldDirectory)
-                    .ToArray()
-                : Directory
-                    .EnumerateFiles(saveProfiles, "WorldDescription.json", SearchOption.AllDirectories)
-                    .Select(Path.GetDirectoryName)
-                    .Where(path => !string.IsNullOrWhiteSpace(path))
-                    .Cast<string>()
-                    .Where(IsWorldDirectory)
-                    .ToArray();
-
-            return candidates
-                .OrderBy(IsBackupWorldDirectory)
-                .ThenByDescending(GetWorldDirectoryLastWriteUtc)
-                .FirstOrDefault();
+            return WindroseWorldLocator.LocateWorldDirectory(gameDirectory, worldIslandId).Path;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
-        }
-    }
-
-    private static bool IsWorldDirectory(string path)
-    {
-        return string.Equals(
-            Path.GetFileName(Path.GetDirectoryName(path)),
-            "Worlds",
-            StringComparison.OrdinalIgnoreCase) &&
-            HasWorldDataFiles(path);
-    }
-
-    private static bool HasWorldDataFiles(string path)
-    {
-        try
-        {
-            return File.Exists(Path.Combine(path, "WorldDescription.json")) ||
-                   Directory.EnumerateFiles(path, "*.sst", SearchOption.TopDirectoryOnly).Any();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    private static bool IsBackupWorldDirectory(string path)
-    {
-        return path
-            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            .Any(static part => part.Contains("backup", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static DateTime GetWorldDirectoryLastWriteUtc(string path)
-    {
-        try
-        {
-            return Directory
-                .EnumerateFiles(path)
-                .Where(file => string.Equals(Path.GetExtension(file), ".sst", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(Path.GetFileName(file), "WorldDescription.json", StringComparison.OrdinalIgnoreCase))
-                .Select(File.GetLastWriteTimeUtc)
-                .DefaultIfEmpty(Directory.GetLastWriteTimeUtc(path))
-                .Max();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return DateTime.MinValue;
         }
     }
 
@@ -311,153 +266,147 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
 
     private static IReadOnlyList<WindroseMapPoint> ScanWorldDirectory(string worldDirectory)
     {
-        var points = new List<WindroseMapPoint>();
+        var scan = new SaveScan();
         try
         {
             foreach (var path in Directory
                 .EnumerateFiles(worldDirectory, "*.sst", SearchOption.TopDirectoryOnly)
                 .OrderBy(static path => path, StringComparer.OrdinalIgnoreCase))
             {
-                ScanSstFile(path, points);
+                ScanSstFile(path, scan);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
 
-        return WindroseMapPointMerger.Merge(points);
+        return WindroseMapPointMerger.Merge(scan.Points());
     }
 
-    private static void ScanSstFile(string path, List<WindroseMapPoint> points)
+    private static void ScanSstFile(string path, SaveScan scan)
     {
         byte[] bytes;
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             bytes = new byte[stream.Length];
-            var offset = 0;
-            while (offset < bytes.Length)
-            {
-                var read = stream.Read(bytes, offset, bytes.Length - offset);
-                if (read == 0)
-                {
-                    break;
-                }
-
-                offset += read;
-            }
+            stream.ReadExactly(bytes);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return;
         }
 
-        var start = 0;
-        while (true)
+        foreach (var record in WindroseSaveRecordReader.ReadDocuments(bytes, BsonText, "InstigatorId"))
         {
-            var index = IndexOf(bytes, WorldLocationToken, start);
-            if (index < 0)
-            {
-                break;
-            }
+            scan.Add(record, CreateResourceMarker(record));
+        }
 
-            if (TryCreateMarker(bytes, index) is { } point)
-            {
-                points.Add(point);
-            }
+        foreach (var record in WindroseSaveRecordReader.ReadDocuments(bytes, BsonObject, "Actor"))
+        {
+            scan.Add(record, CreateChestMarker(record));
+        }
 
-            start = index + WorldLocationToken.Length;
+        foreach (var bell in WindroseSaveRecordReader.ReadBuildings(bytes, "DA_BI_Utilities_FastTravelBell_"))
+        {
+            if (IsUsableWorldCoordinate(bell.X, bell.Y, bell.Z))
+            {
+                // The second bell design is the one players build; the third stands in the towns the game places.
+                scan.AddBell(bell, isTown: bell.ItemPath.EndsWith("_03", StringComparison.Ordinal));
+            }
         }
     }
 
-    private static int IndexOf(byte[] bytes, byte[] token, int start)
+    private static WindroseMapPoint? CreateResourceMarker(IReadOnlyDictionary<string, object?> record)
     {
-        if (start >= bytes.Length)
-        {
-            return -1;
-        }
-
-        var index = bytes.AsSpan(start).IndexOf(token);
-        return index < 0 ? -1 : start + index;
-    }
-
-    private static WindroseMapPoint? TryCreateMarker(byte[] bytes, int locationIndex)
-    {
-        if (!TryReadWorldLocation(bytes, locationIndex, out var x, out var y, out var z))
+        // An item with an instigator was dropped there by a player.
+        if (!string.IsNullOrEmpty(ReadText(record, "InstigatorId")))
         {
             return null;
         }
 
-        var context = ReadMarkerContext(bytes, locationIndex);
-        var recordContext = ReadRecordContext(bytes, locationIndex);
-        var forwardContext = ReadForwardRecordContext(bytes, locationIndex);
-        var marker = ClassifyMarker(context, recordContext, forwardContext);
-        if (marker is null || !IsUsableWorldCoordinate(x, y, z, marker.Kind))
+        var item = ReadText(record, "ItemsStack", "Item", "ItemParams");
+        var name = item switch
+        {
+            _ when item.Contains("Resource_Iron_T03", StringComparison.OrdinalIgnoreCase) => "Ancient Debris Site",
+            _ when item.Contains("Resource_Iron_T02", StringComparison.OrdinalIgnoreCase) => "Iron Deposit",
+            _ when item.Contains("Resource_CopperOre", StringComparison.OrdinalIgnoreCase) => "Copper Deposit",
+            _ => null
+        };
+        return name is null ? null : CreatePoint(name, "resource", ReadObject(record, "WorldLocation"));
+    }
+
+    private static WindroseMapPoint? CreateChestMarker(IReadOnlyDictionary<string, object?> record)
+    {
+        var chestClass = ReadText(record, "Chest", "ChestClass");
+        if (chestClass.Length == 0 || ContainsAny(chestClass, TemporaryContainers))
         {
             return null;
         }
 
-        return new WindroseMapPoint(marker.Name, marker.Kind, x, y, z);
+        return ClassifyChestLocation(record, chestClass) is { } name
+            ? CreatePoint(name, "location", ReadObject(record, "Actor", "ActorData", "WorldLocation"))
+            : null;
     }
 
-    private static string ReadRecordContext(byte[] bytes, int locationIndex)
+    private static string? ClassifyChestLocation(IReadOnlyDictionary<string, object?> record, string chestClass)
     {
-        var contextStart = Math.Max(0, locationIndex - 1800);
-        return Encoding.UTF8.GetString(bytes, contextStart, locationIndex - contextStart);
-    }
-
-    private static string ReadForwardRecordContext(byte[] bytes, int locationIndex)
-    {
-        var contextStart = locationIndex + WorldLocationToken.Length;
-        if (contextStart >= bytes.Length)
+        var tags = new[]
         {
-            return "";
-        }
-
-        var contextLength = Math.Min(bytes.Length - contextStart, ForwardRecordWindowChars);
-        var context = Encoding.UTF8.GetString(bytes, contextStart, contextLength);
-        var boundaryIndex = new[] { "_guid", "EndActorData", "WorldLocation" }
-            .Select(boundary => context.IndexOf(boundary, StringComparison.OrdinalIgnoreCase))
-            .Where(index => index > 0)
-            .DefaultIfEmpty(-1)
-            .Min();
-        return boundaryIndex > 0 ? context[..boundaryIndex] : context;
-    }
-
-    private static string ReadMarkerContext(byte[] bytes, int locationIndex)
-    {
-        var contextStart = Math.Max(0, locationIndex - 1800);
-        var beforeLocation = Encoding.UTF8.GetString(bytes, contextStart, locationIndex - contextStart);
-        var focusedStart = 0;
-        foreach (var boundary in new[] { "_meta ChangeRevision", "ActorData", "InstigatorId", "SpawnRecordId", "ItemParams" })
+            ReadText(record, "CollectCounterTag", "TagName"),
+            ReadText(record, "OptionalPersonalInventoryUniqueId", "TagName")
+        };
+        foreach (var tag in tags)
         {
-            var index = beforeLocation.LastIndexOf(boundary, StringComparison.OrdinalIgnoreCase);
-            if (index > focusedStart)
+            if (tag.StartsWith("Scenario.TreasureMap.", StringComparison.OrdinalIgnoreCase))
             {
-                focusedStart = index;
+                return CreateTreasureMapName(tag);
             }
         }
 
-        return focusedStart > 0 ? beforeLocation[focusedStart..] : beforeLocation;
+        var name = tags
+            .Where(static tag => tag.StartsWith("Scenario.Chest.", StringComparison.OrdinalIgnoreCase) &&
+                                 !tag.StartsWith(PersonalChestTagPrefix, StringComparison.OrdinalIgnoreCase))
+            .Select(CreateScenarioLocationName)
+            .FirstOrDefault(static name => name is not null)
+            ?? ReadLootFolderLocation(record);
+
+        // Blackbeard's crew also leaves chests in dungeons, ruins and arenas, which keep their own name.
+        return ContainsAny(chestClass, "ChestVisual_Blackbeard", "_BBChest_") &&
+               (name is null || name.EndsWith("Camp", StringComparison.Ordinal))
+            ? "Ransacked Blackbeard Pirate Camp"
+            : name;
     }
 
-    private static bool TryReadWorldLocation(byte[] bytes, int locationIndex, out double x, out double y, out double z)
+    private static string? ReadLootFolderLocation(IReadOnlyDictionary<string, object?> record)
     {
-        x = 0;
-        y = 0;
-        z = 0;
-        if (locationIndex + 51 > bytes.Length)
+        foreach (var field in new[] { "OptionalPersonalLoot", "OptionalSharedLoot" })
         {
-            return false;
+            foreach (var folder in ReadText(record, field).Split('/'))
+            {
+                if (LocationByLootFolder.TryGetValue(folder, out var name))
+                {
+                    return name;
+                }
+            }
         }
 
-        x = BitConverter.ToDouble(bytes, locationIndex + 21);
-        y = BitConverter.ToDouble(bytes, locationIndex + 32);
-        z = BitConverter.ToDouble(bytes, locationIndex + 43);
-        return IsReadableWorldCoordinate(x, y, z);
+        return null;
     }
 
-    private static bool IsReadableWorldCoordinate(double x, double y, double z)
+    private static WindroseMapPoint? CreatePoint(string name, string kind, IReadOnlyDictionary<string, object?>? location)
+    {
+        return location is not null &&
+               location.GetValueOrDefault("X") is double x &&
+               location.GetValueOrDefault("Y") is double y &&
+               location.GetValueOrDefault("Z") is double z &&
+               IsUsableWorldCoordinate(x, y, z)
+            ? new WindroseMapPoint(name, kind, x, y, z)
+            : null;
+    }
+
+    // The inside of a cave or dungeon is built tens of kilometres above its island, so Z is no reason to leave it out.
+    private static bool IsUsableWorldCoordinate(double x, double y, double z)
     {
         return double.IsFinite(x) &&
                double.IsFinite(y) &&
@@ -468,185 +417,28 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
                (Math.Abs(x) >= 100 || Math.Abs(y) >= 100);
     }
 
-    private static bool IsUsableWorldCoordinate(double x, double y, double z, string kind)
+    private static IReadOnlyDictionary<string, object?>? ReadObject(IReadOnlyDictionary<string, object?> record, params string[] path)
     {
-        if (!IsReadableWorldCoordinate(x, y, z))
+        var current = record;
+        foreach (var name in path)
         {
-            return false;
-        }
-
-        // Scenario POIs can carry large serialized Z values; map placement is driven by X/Y.
-        return kind.Equals("location", StringComparison.OrdinalIgnoreCase) ||
-               Math.Abs(z) <= 250_000;
-    }
-
-    private static MarkerDefinition? ClassifyMarker(string context, string recordContext, string forwardContext)
-    {
-        if (ContainsAny(
-            context,
-            "BP_PosthumousContainer",
-            "DropInventory",
-            "DeathContainer",
-            "Pickup",
-            "BuildingSave",
-            "ConstructedBuilding"))
-        {
-            return null;
-        }
-
-        if (ContainsAny(
-                context,
-                "AncientDebrisSite",
-                "AncientDebris",
-                "Ancient Debris",
-                "AncientScraps",
-                "Ancient Scraps",
-                "Resource_Iron_T03",
-                "Resource_Iron_T3",
-                "Ore_Iron_T03",
-                "Ore_Iron_T3"))
-        {
-            return new MarkerDefinition("Ancient Debris Site", "resource");
-        }
-
-        if (ContainsAny(
-            context,
-            "CopperDeposit",
-            "CopperCave",
-            "CopperOreDeposit",
-            "Resource_CopperOre",
-            "CopperOre"))
-        {
-            return new MarkerDefinition("Copper Deposit", "resource");
-        }
-
-        if (ContainsAny(
-            context,
-            "IronCaverns",
-            "IronCavern",
-            "IronDeposit",
-            "IronOreDeposit",
-            "Resource_Iron_T02",
-            "Resource_Iron_T2",
-            "IronOre"))
-        {
-            return new MarkerDefinition("Iron Deposit", "resource");
-        }
-
-        if (ContainsAny(context, "FastTravelBell", "Fast Travel Bell", "TravelBell"))
-        {
-            return new MarkerDefinition("Fast Travel Bell", "fast-travel");
-        }
-
-        if (TryClassifyScenarioLocation(context, recordContext, forwardContext) is { } scenarioLocation)
-        {
-            return scenarioLocation;
-        }
-
-        return null;
-    }
-
-    private static MarkerDefinition? TryClassifyScenarioLocation(string context, string recordContext, string forwardContext)
-    {
-        if (!ContainsAny($"{context} {forwardContext}", "Scenario.Chest.Personal", "R5BLIslandChest", "ChestClass"))
-        {
-            return null;
-        }
-
-        var focusedRecordContext = recordContext.Length > ScenarioTagFocusedWindowChars
-            ? recordContext[^ScenarioTagFocusedWindowChars..]
-            : recordContext;
-        if (TryClassifyTreasureMapLocationFromTags(forwardContext) is { } treasureMapMarker)
-        {
-            return treasureMapMarker;
-        }
-
-        if (ContainsAny($"{context} {focusedRecordContext} {forwardContext}", "BP_ChestVisual_Blackbeard", "ChestVisual_Blackbeard"))
-        {
-            return new MarkerDefinition("Ransacked Blackbeard Pirate Camp", "location");
-        }
-
-        if (ContainsAny(forwardContext, "CollectCounterTag", "OptionalPersonalLoot", "ChestClass") &&
-            TryClassifyScenarioLocationFromTags(forwardContext) is { } currentRecordMarker)
-        {
-            return currentRecordMarker;
-        }
-
-        return TryClassifyScenarioLocationFromTags(focusedRecordContext);
-    }
-
-    private static MarkerDefinition? TryClassifyTreasureMapLocationFromTags(string context)
-    {
-        var tags = ScenarioTagRegex
-            .Matches(context)
-            .Reverse()
-            .Select(match => match.Value.TrimEnd('.'))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
-        foreach (var tag in tags)
-        {
-            if (tag.StartsWith("Scenario.TreasureMap.", StringComparison.OrdinalIgnoreCase) &&
-                CreateTreasureMapMarker(tag) is { } treasureMarker)
+            if (current.GetValueOrDefault(name) is not IReadOnlyDictionary<string, object?> next)
             {
-                return treasureMarker;
-            }
-        }
-
-        return null;
-    }
-
-    private static MarkerDefinition? TryClassifyScenarioLocationFromTags(string context)
-    {
-        var tags = ScenarioTagRegex
-            .Matches(context)
-            .Reverse()
-            .Select(match => match.Value.TrimEnd('.'))
-            .Where(tag => !tag.Contains(".Personal.", StringComparison.OrdinalIgnoreCase))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
-        foreach (var tag in tags)
-        {
-            if (tag.StartsWith("Scenario.TreasureMap.", StringComparison.OrdinalIgnoreCase) &&
-                CreateTreasureMapMarker(tag) is { } treasureMarker)
-            {
-                return treasureMarker;
+                return null;
             }
 
-            if (IsScenarioLocationTag(tag) &&
-                CreateScenarioLocationMarker(tag) is { } marker)
-            {
-                return marker;
-            }
+            current = next;
         }
 
-        return null;
+        return current;
     }
 
-    private static bool IsScenarioLocationTag(string tag)
+    private static string ReadText(IReadOnlyDictionary<string, object?> record, params string[] path)
     {
-        return ContainsAny(
-            tag,
-            ".Treasure.",
-            "Camp",
-            "Ruin",
-            "Dungeon",
-            "Dungeons",
-            "BossArena",
-            "Cave",
-            "Sacrificial",
-            "Sacrifice",
-            "Stargazer",
-            "FireBowl",
-            "Trial",
-            "Circle",
-            "Farm",
-            "Smuggler",
-            "Buccaneer",
-            "DeadmanChest",
-            "Fisherman",
-            "Shipwreck",
-            "Reefs");
+        return ReadObject(record, path[..^1])?.GetValueOrDefault(path[^1]) as string ?? "";
     }
 
-    private static MarkerDefinition? CreateTreasureMapMarker(string tag)
+    private static string CreateTreasureMapName(string tag)
     {
         var parts = SplitScenarioTag(tag);
         var blackbeardIndex = Array.FindIndex(parts, part => part.Equals("Blackbeard", StringComparison.OrdinalIgnoreCase));
@@ -654,19 +446,14 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
             blackbeardIndex + 1 < parts.Length &&
             int.TryParse(parts[blackbeardIndex + 1], out var mapNumber))
         {
-            return new MarkerDefinition($"Blackbeard Crew's {OrdinalWord(mapNumber)} Map", "location");
+            return $"Blackbeard Crew's {OrdinalWord(mapNumber)} Map";
         }
 
-        return new MarkerDefinition("Treasure Map Location", "location");
+        return "Treasure Map Location";
     }
 
-    private static MarkerDefinition? CreateScenarioLocationMarker(string tag)
+    private static string? CreateScenarioLocationName(string tag)
     {
-        if (tag.Contains("GardenRuin", StringComparison.OrdinalIgnoreCase))
-        {
-            return new MarkerDefinition("Ransacked Blackbeard Pirate Camp", "location");
-        }
-
         var parts = SplitScenarioTag(tag)
             .Skip(2)
             .Where(part => !part.Equals("CurrScore", StringComparison.OrdinalIgnoreCase))
@@ -685,7 +472,7 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
         }
 
         var name = string.Join(" ", words.Where(word => !string.IsNullOrWhiteSpace(word))).Trim();
-        return name.Length > 0 ? new MarkerDefinition(name, "location") : null;
+        return name.Length > 0 ? name : null;
     }
 
     private static string[] SplitScenarioTag(string tag)
@@ -719,6 +506,7 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
             ["CampPrison"] = "Prison Camp",
             ["CampShelf"] = "Shelf Camp",
             ["DeadmanChest"] = "Dead Man's Chest",
+            ["Dungeons"] = "Dungeon",
             ["FarmSacrifice"] = "Sacrificial Farm",
             ["FireBowlRuins"] = "Fire Bowl Ruins",
             ["GardenRuin"] = "Garden Ruin",
@@ -731,7 +519,9 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
             ["BiggerBoat"] = "Shipwreck",
             ["BrigantineReefsUndead"] = "Undead Reef",
             ["BrigReefsUndead"] = "Undead Reef",
-            ["BigMerchantReefs"] = "Merchant Reef"
+            ["BigMerchantReefs"] = "Merchant Reef",
+            ["KetchShelf"] = "Shipwreck",
+            ["StrongCorruptedZone"] = "Corrupted Zone"
         };
         if (replacements.TryGetValue(part, out var replacement))
         {
@@ -778,7 +568,51 @@ public sealed class WindroseStaticMapMarkerImporter : IWindroseStaticMapMarkerIm
         return false;
     }
 
-    private sealed record MarkerDefinition(string Name, string Kind);
+    // A save keeps older versions of a record until the game tidies the files up; only the newest one counts.
+    private sealed class SaveScan
+    {
+        private readonly Dictionary<string, (long Revision, WindroseMapPoint? Point)> _records = new(StringComparer.Ordinal);
+        private readonly List<WindroseMapPoint> _points = [];
+        private readonly HashSet<(double X, double Y, double Z)> _bells = [];
+        private readonly HashSet<(double X, double Y, double Z)> _towns = [];
+
+        public void AddBell(WindroseSaveBuilding bell, bool isTown)
+        {
+            (isTown ? _towns : _bells).Add((bell.X, bell.Y, bell.Z));
+        }
+
+        public void Add(IReadOnlyDictionary<string, object?> record, WindroseMapPoint? point)
+        {
+            var id = ReadText(record, "_guid");
+            if (id.Length == 0)
+            {
+                if (point is not null)
+                {
+                    _points.Add(point);
+                }
+
+                return;
+            }
+
+            var revision = ReadObject(record, "_meta")?.GetValueOrDefault("ChangeRevision") as long? ?? 0;
+            if (!_records.TryGetValue(id, out var known) || revision >= known.Revision)
+            {
+                _records[id] = (revision, point);
+            }
+        }
+
+        public IReadOnlyList<WindroseMapPoint> Points()
+        {
+            return
+            [
+                .. _points,
+                .. _records.Values.Select(static record => record.Point).OfType<WindroseMapPoint>(),
+                .. _bells.Order().Select(static at => new WindroseMapPoint("Fast Travel Bell", "fast-travel", at.X, at.Y, at.Z)),
+                .. _towns.Order().Select(static (at, index) =>
+                    new WindroseMapPoint($"Faction Town {index + 1}", "fast-travel", at.X, at.Y, at.Z))
+            ];
+        }
+    }
 
     private sealed class StaticMapMarkerCache
     {

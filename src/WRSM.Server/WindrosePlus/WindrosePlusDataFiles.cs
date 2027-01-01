@@ -13,11 +13,24 @@ public interface IWindrosePlusDataFiles
     WindroseMapLayout? ReadMapLayout();
     WindroseMapLayout? ReadGeneratedTerrainLayout();
     WindroseLiveMap? ReadLiveMap();
+
+    // The WRSM plugin's own live-map file: fresh, stale or absent, with the entities only when it is fresh.
+    WrsmPluginFeed ReadPluginFeed();
+
+    // The snapshot WRSM's own relay last wrote, while it is recent. Authoritative even when empty: the relay only
+    // writes it after wrsm.map answered. Null when there is no such file or it is too old.
+    WindroseLiveMap? ReadFreshRelayLiveMap();
+
+    // When the plugin wrote wrsm_world_layout.json, or null when that file is absent, empty or not the plugin's.
+    DateTimeOffset? ReadPluginLayoutGeneratedAt();
     Task RememberPlayersAsync(IReadOnlyList<WindrosePlayer> players, CancellationToken cancellationToken = default);
     Task WriteWrsmLiveMapAsync(WindroseLiveMap liveMap, CancellationToken cancellationToken = default);
     Task WriteWrsmMapLayoutAsync(WindroseMapLayout layout, CancellationToken cancellationToken = default);
     WindroseMapTile? ReadMapTile(int zoom, int x, int y);
     IReadOnlyList<WindroseRconLogEntry>? ReadRconLog();
+
+    // The command list WindrosePlus writes when it loads; its dashboard serves this same file. Empty when there is none.
+    IReadOnlyList<WindroseCommand> ReadCommands();
 }
 
 public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
@@ -27,21 +40,41 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
         "(?:PlayerName|CharacterName|DisplayName|UserName|NickName|Name)\\s*[:=]\\s*\"?(?<name>[A-Za-z0-9 _.'\\-]{2,64})",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private readonly WrsmConfig _config;
+    // The relay polls every ten seconds while nobody is online, so its snapshot stays current for longer than that.
+    private const int RelayFreshWindowFloorSeconds = 25;
 
-    public WindrosePlusDataFiles(WrsmConfig config)
+    // The relay marks the snapshots it writes, so they are never mistaken for the plugin's own feed.
+    private const string RelaySourceName = "wrsm-relay";
+
+    private readonly WrsmConfig _config;
+    private readonly TimeProvider _time;
+    private readonly object _pluginFeedGate = new();
+    private string? _lastPluginFeedPath;
+    private WrsmPluginFeed? _lastPluginFeed;
+
+    public WindrosePlusDataFiles(WrsmConfig config, TimeProvider? timeProvider = null)
     {
         _config = config;
+        _time = timeProvider ?? TimeProvider.System;
     }
 
+    // Health from the WindrosePlus heartbeat files. The files outlive the game, so their own state ("running") is only
+    // reported while the heartbeat is recent; an older one reads as "stale" with the heartbeat time attached.
     public WindrosePlusHealth? ReadHealth()
     {
-        var status = ReadJson(DataPath("rcon_status.json"));
+        var now = _time.GetUtcNow();
+        var statusPath = DataPath("rcon_status.json");
+        var status = ReadJson(statusPath);
         if (status is null)
         {
-            return ReadStatus() is { WindrosePlusVersion.Length: > 0 } snapshot
-                ? new WindrosePlusHealth("ok", snapshot.WindrosePlusVersion)
-                : null;
+            var serverStatusPath = DataPath("server_status.json");
+            if (ReadStatus() is not { WindrosePlusVersion.Length: > 0 } snapshot)
+            {
+                return null;
+            }
+
+            var fallbackHeartbeat = ReadHeartbeat(ReadJson(serverStatusPath)?.RootElement, "timestamp", serverStatusPath);
+            return ApplyHeartbeatFreshness("running", snapshot.WindrosePlusVersion, fallbackHeartbeat, now);
         }
 
         var root = status.RootElement;
@@ -49,7 +82,54 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
         var version = ReadString(root, "version");
         return string.IsNullOrWhiteSpace(state)
             ? null
-            : new WindrosePlusHealth(state, version);
+            : ApplyHeartbeatFreshness(state, version, ReadHeartbeat(root, "ts", statusPath), now);
+    }
+
+    private static WindrosePlusHealth ApplyHeartbeatFreshness(
+        string state,
+        string version,
+        DateTimeOffset? heartbeat,
+        DateTimeOffset now)
+    {
+        if (WindrosePlusFreshness.IsFresh(heartbeat, now))
+        {
+            return new WindrosePlusHealth(state, version, heartbeat);
+        }
+
+        var reason = heartbeat.HasValue
+            ? $"No WindrosePlus heartbeat for {FormatAge(now - heartbeat.Value)}."
+            : "WindrosePlus heartbeat has no timestamp.";
+        return new WindrosePlusHealth(WindrosePlusHealth.StaleStatus, version, heartbeat, reason);
+    }
+
+    // The file's own timestamp field, or its last write time when the field is missing.
+    private static DateTimeOffset? ReadHeartbeat(JsonElement? root, string timestampField, string path)
+    {
+        if (root is { } element && ReadUnixTimestamp(element, timestampField) is { } stamped)
+        {
+            return stamped;
+        }
+
+        try
+        {
+            return File.Exists(path) ? new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static string FormatAge(TimeSpan age)
+    {
+        if (age < TimeSpan.Zero)
+        {
+            return "an unknown time";
+        }
+
+        return age.TotalMinutes < 120
+            ? $"{Math.Max(1, (int)Math.Round(age.TotalMinutes))} min"
+            : $"{(int)age.TotalHours} h";
     }
 
     public WindroseStatus? ReadStatus()
@@ -143,7 +223,20 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
             WorldMaxY: ReadDouble(root, "world_max_y"),
             TileSize: ReadInt32(root, "tile_size"),
             MaxZoom: ReadInt32(root, "max_zoom"),
-            IslandBounds: islandBounds);
+            IslandBounds: islandBounds,
+            Orientation: ReadRawOrientation(root));
+    }
+
+    // Absent or JSON null means tiles from before the orientation field existed. Any other non-string value is passed on
+    // as its raw text so the endpoint reports it as unsupported instead of treating it as legacy.
+    private static string? ReadRawOrientation(JsonElement root)
+    {
+        if (!root.TryGetProperty("orientation", out var value) || value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+
+        return value.ValueKind == JsonValueKind.String ? value.GetString() : value.GetRawText();
     }
 
     public WindroseMapLayout? ReadMapLayout()
@@ -164,6 +257,12 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
 
     public WindroseLiveMap? ReadLiveMap()
     {
+        // A fresh plugin feed is the whole answer, even with nothing in it: no console-history leftovers are mixed in.
+        if (ReadPluginFeed().LiveMap is { } pluginMap)
+        {
+            return pluginMap;
+        }
+
         var live = ReadWrsmLiveMapFile() ?? ReadLiveMapFile();
         var latestWrsmMap = ReadLatestWrsmMap();
         if (live is null && latestWrsmMap is null)
@@ -187,6 +286,235 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
         return new WindroseLiveMap(players, mobs, points, live?.Timestamp);
     }
 
+    public WrsmPluginFeed ReadPluginFeed()
+    {
+        var path = DataPath("wrsm_live_map.json");
+        using var document = ReadJson(path);
+        if (document is null)
+        {
+            // The plugin replaces the file by remove-then-rename, so a missing or half-written file is not proof the
+            // feed is gone: the last good snapshot stays valid until its own freshness window runs out.
+            return LastGoodPluginFeed(path);
+        }
+
+        if (!IsPluginFile(document.RootElement))
+        {
+            RememberPluginFeed(path, null);
+            return WrsmPluginFeed.None;
+        }
+
+        var feed = BuildPluginFeed(document.RootElement);
+        RememberPluginFeed(path, feed);
+        return feed;
+    }
+
+    private WrsmPluginFeed LastGoodPluginFeed(string path)
+    {
+        WrsmPluginFeed? last;
+        lock (_pluginFeedGate)
+        {
+            last = string.Equals(_lastPluginFeedPath, path, StringComparison.OrdinalIgnoreCase) ? _lastPluginFeed : null;
+        }
+
+        if (last is { LiveMap: not null } &&
+            WrsmPluginFeed.Classify(
+                last.Timestamp,
+                last.IntervalSeconds,
+                _config.LiveMapRelay.MaxAgeSeconds,
+                _time.GetUtcNow()) == WrsmPluginFeedState.Fresh)
+        {
+            return last;
+        }
+
+        return WrsmPluginFeed.None;
+    }
+
+    private void RememberPluginFeed(string path, WrsmPluginFeed? feed)
+    {
+        lock (_pluginFeedGate)
+        {
+            _lastPluginFeedPath = path;
+            _lastPluginFeed = feed;
+        }
+    }
+
+    private WrsmPluginFeed BuildPluginFeed(JsonElement root)
+    {
+        var timestamp = ReadSeconds(root, "timestamp");
+        var intervalSeconds = ReadIntervalSeconds(root);
+        var version = ReadString(root, "pluginVersion");
+        var pluginVersion = version.Length > 0 ? version : null;
+        var markersTimestamp = ReadSeconds(root, "markersTimestamp");
+        var state = WrsmPluginFeed.Classify(
+            timestamp,
+            intervalSeconds,
+            _config.LiveMapRelay.MaxAgeSeconds,
+            _time.GetUtcNow());
+        if (state != WrsmPluginFeedState.Fresh)
+        {
+            return new WrsmPluginFeed(state, timestamp, intervalSeconds, pluginVersion, markersTimestamp);
+        }
+
+        var liveMap = new WindroseLiveMap(
+            ReadPluginPlayers(root),
+            root.TryGetProperty("mobs", out var mobs) ? ReadMapPoints(mobs, "mob") : [],
+            root.TryGetProperty("pointsOfInterest", out var points) ? ReadMapPoints(points, "poi") : [],
+            timestamp);
+        return new WrsmPluginFeed(state, timestamp, intervalSeconds, pluginVersion, markersTimestamp, liveMap);
+    }
+
+    public WindroseLiveMap? ReadFreshRelayLiveMap()
+    {
+        using var document = ReadJson(DataPath("wrsm_live_map.json"));
+        if (document is null ||
+            document.RootElement.ValueKind != JsonValueKind.Object ||
+            !string.Equals(ReadString(document.RootElement, "source"), RelaySourceName, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var root = document.RootElement;
+        var timestamp = ReadSeconds(root, "timestamp");
+        if (!timestamp.HasValue)
+        {
+            return null;
+        }
+
+        var ageSeconds = _time.GetUtcNow().ToUnixTimeSeconds() - timestamp.Value;
+        var windowSeconds = Math.Clamp(
+            Math.Max(RelayFreshWindowFloorSeconds, _config.LiveMapRelay.MaxAgeSeconds),
+            1,
+            WrsmPluginFeed.MaxFreshAgeSeconds);
+        if (ageSeconds < -WrsmPluginFeed.MaxFutureSkewSeconds || ageSeconds > windowSeconds)
+        {
+            return null;
+        }
+
+        return new WindroseLiveMap(
+            root.TryGetProperty("players", out var players) ? ReadPlayers(players) : [],
+            root.TryGetProperty("mobs", out var mobs) ? ReadMapPoints(mobs, "mob") : [],
+            root.TryGetProperty("pointsOfInterest", out var points) ? ReadMapPoints(points, "poi") : [],
+            timestamp)
+        {
+            Nodes = root.TryGetProperty("nodes", out var nodes) ? ReadMapPoints(nodes, "resource") : []
+        };
+    }
+
+    public DateTimeOffset? ReadPluginLayoutGeneratedAt()
+    {
+        var path = DataPath("wrsm_world_layout.json");
+        if (ReadMapLayoutJson(path) is not { Landmasses.Count: > 0 } layout ||
+            !string.Equals(layout.Source, WrsmPluginFeed.SourceName, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (layout.GeneratedAt is { } generatedAt)
+        {
+            return generatedAt;
+        }
+
+        try
+        {
+            return new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsPluginFile(JsonElement root)
+    {
+        return root.ValueKind == JsonValueKind.Object &&
+            string.Equals(ReadString(root, "source"), WrsmPluginFeed.SourceName, StringComparison.Ordinal);
+    }
+
+    // Anyone the plugin lists is online by definition, so a player entry carries no alive/online flags of its own.
+    private static IReadOnlyList<WindrosePlayer> ReadPluginPlayers(JsonElement root)
+    {
+        if (!root.TryGetProperty("players", out var players) || players.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<WindrosePlayer>();
+        }
+
+        var result = new List<WindrosePlayer>();
+        foreach (var player in players.EnumerateArray())
+        {
+            if (player.ValueKind != JsonValueKind.Object ||
+                ReadDouble(player, "x") is not { } x ||
+                ReadDouble(player, "y") is not { } y ||
+                ReadDouble(player, "z") is not { } z)
+            {
+                continue;
+            }
+
+            result.Add(new WindrosePlayer(ReadString(player, "name"), true, x, y, z));
+        }
+
+        return result;
+    }
+
+    private static int ReadIntervalSeconds(JsonElement root)
+    {
+        var seconds = root.TryGetProperty("intervalSeconds", out var value) &&
+            value.ValueKind == JsonValueKind.Number &&
+            value.TryGetDouble(out var parsed) &&
+            double.IsFinite(parsed) &&
+            parsed > 0
+            ? Math.Ceiling(parsed)
+            : WrsmPluginFeed.DefaultIntervalSeconds;
+        return (int)Math.Min(seconds, 3600);
+    }
+
+    // Unix seconds as the plugin writes them; a fractional value is floored.
+    private static long? ReadSeconds(JsonElement element, string name)
+    {
+        if (!element.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Number)
+        {
+            return null;
+        }
+
+        if (value.TryGetInt64(out var whole))
+        {
+            return whole;
+        }
+
+        return value.TryGetDouble(out var fractional) && double.IsFinite(fractional) && Math.Abs(fractional) < 1e12
+            ? (long)Math.Floor(fractional)
+            : null;
+    }
+
+    public IReadOnlyList<WindroseCommand> ReadCommands()
+    {
+        using var document = ReadJson(DataPath("commands.json"));
+        if (document is null ||
+            document.RootElement.ValueKind != JsonValueKind.Object ||
+            !document.RootElement.TryGetProperty("commands", out var commands) ||
+            commands.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<WindroseCommand>();
+        }
+
+        var result = new List<WindroseCommand>();
+        foreach (var command in commands.EnumerateArray())
+        {
+            if (command.ValueKind != JsonValueKind.Object || ReadString(command, "name") is not { Length: > 0 } name)
+            {
+                continue;
+            }
+
+            var usage = ReadString(command, "usage");
+            result.Add(new WindroseCommand(
+                name,
+                string.IsNullOrWhiteSpace(usage) ? name : usage,
+                ReadString(command, "description"),
+                ReadString(command, "category")));
+        }
+
+        return result;
+    }
+
     public async Task RememberPlayersAsync(IReadOnlyList<WindrosePlayer> players, CancellationToken cancellationToken = default)
     {
         var friendlyPlayers = players
@@ -199,10 +527,12 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
 
         var known = new Dictionary<string, WindroseKnownPlayer>(StringComparer.OrdinalIgnoreCase);
         AddKnownPlayers(known, ReadKnownPlayersFile());
-        var now = DateTimeOffset.UtcNow;
+        var now = _time.GetUtcNow();
         foreach (var player in friendlyPlayers)
         {
-            known[player.Name] = new WindroseKnownPlayer(player.Name, player.RconName, now);
+            // The plugin's player list has no command names, so one that is already known is kept.
+            var rconName = player.RconName ?? known.GetValueOrDefault(player.Name)?.RconName;
+            known[player.Name] = new WindroseKnownPlayer(player.Name, rconName, now);
         }
 
         var directory = DataPath("");
@@ -228,7 +558,17 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
         Directory.CreateDirectory(directory);
         var path = DataPath("wrsm_live_map.json");
         var tempPath = path + ".tmp";
-        var json = JsonSerializer.Serialize(liveMap, JsonOptions);
+        var json = JsonSerializer.Serialize(
+            new
+            {
+                source = RelaySourceName,
+                players = liveMap.Players,
+                mobs = liveMap.Mobs,
+                pointsOfInterest = liveMap.PointsOfInterest,
+                nodes = liveMap.Nodes,
+                timestamp = liveMap.Timestamp
+            },
+            JsonOptions);
         await File.WriteAllTextAsync(tempPath, json, cancellationToken);
         File.Move(tempPath, path, overwrite: true);
     }
@@ -329,14 +669,8 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
 
     private IReadOnlyList<string> ReadSavedPlayerNames()
     {
-        var saveProfiles = Path.Combine(_config.Operations.GameDirectory, "R5", "Saved", "SaveProfiles");
-        if (string.IsNullOrWhiteSpace(_config.Operations.GameDirectory) || !Directory.Exists(saveProfiles))
-        {
-            return Array.Empty<string>();
-        }
-
-        var worldDirectories = ResolveSelectedWorldDirectories(saveProfiles, ReadServerDescriptionIdentity().WorldIslandId);
-        if (worldDirectories.Count == 0)
+        var worldDirectory = ResolveSelectedWorldDirectory(ReadServerDescriptionIdentity().WorldIslandId);
+        if (worldDirectory is null)
         {
             return Array.Empty<string>();
         }
@@ -350,9 +684,8 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
                 IgnoreInaccessible = true,
                 AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System | FileAttributes.Temporary
             };
-            foreach (var file in worldDirectories
-                         .SelectMany(directory => Directory.EnumerateFiles(directory, "*", options))
-                         .Where(static file => !IsIgnoredSaveProfilePath(file))
+            foreach (var file in Directory
+                         .EnumerateFiles(worldDirectory, "*", options)
                          .Where(IsLikelyPlayerMetadataFile)
                          .Take(250))
             {
@@ -373,84 +706,21 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
             .ToArray();
     }
 
-    private static IReadOnlyList<string> ResolveSelectedWorldDirectories(string saveProfiles, string worldIslandId)
-    {
-        if (string.IsNullOrWhiteSpace(worldIslandId))
-        {
-            return Array.Empty<string>();
-        }
-
-        try
-        {
-            return Directory
-                .EnumerateDirectories(saveProfiles, worldIslandId, SearchOption.AllDirectories)
-                .Where(IsWorldDirectory)
-                .OrderBy(IsBackupWorldDirectory)
-                .ThenByDescending(GetWorldDirectoryLastWriteUtc)
-                .ToArray();
-        }
-        catch (IOException)
-        {
-            return Array.Empty<string>();
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return Array.Empty<string>();
-        }
-    }
-
-    private static bool IsWorldDirectory(string path)
-    {
-        return string.Equals(
-            Path.GetFileName(Path.GetDirectoryName(path)),
-            "Worlds",
-            StringComparison.OrdinalIgnoreCase) &&
-            HasWorldDataFiles(path);
-    }
-
-    private static bool HasWorldDataFiles(string path)
+    // The live world folder under the shared locator rules (never a *_Backups copy or a stale legacy engine folder);
+    // null when the world cannot be resolved, in which case no saved player names are read.
+    private string? ResolveSelectedWorldDirectory(string worldIslandId)
     {
         try
         {
-            return File.Exists(Path.Combine(path, "WorldDescription.json")) ||
-                   Directory.EnumerateFiles(path, "*.sst", SearchOption.TopDirectoryOnly).Any();
+            return WindroseWorldLocator.LocateWorldDirectory(_config.Operations.GameDirectory, worldIslandId).Path;
         }
         catch (IOException)
         {
-            return false;
+            return null;
         }
         catch (UnauthorizedAccessException)
         {
-            return false;
-        }
-    }
-
-    private static bool IsBackupWorldDirectory(string path)
-    {
-        return path
-            .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            .Any(static part => part.Contains("backup", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static DateTime GetWorldDirectoryLastWriteUtc(string path)
-    {
-        try
-        {
-            return Directory
-                .EnumerateFiles(path)
-                .Where(file => string.Equals(Path.GetExtension(file), ".sst", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(Path.GetFileName(file), "WorldDescription.json", StringComparison.OrdinalIgnoreCase))
-                .Select(File.GetLastWriteTimeUtc)
-                .DefaultIfEmpty(Directory.GetLastWriteTimeUtc(path))
-                .Max();
-        }
-        catch (IOException)
-        {
-            return DateTime.MinValue;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return DateTime.MinValue;
+            return null;
         }
     }
 
@@ -487,12 +757,6 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
             string.Equals(extension, ".txt", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(extension, ".log", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(extension, ".sav", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static bool IsIgnoredSaveProfilePath(string path)
-    {
-        return path.Contains($"{Path.DirectorySeparatorChar}Default_Backups{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) ||
-               path.Contains($"{Path.AltDirectorySeparatorChar}Default_Backups{Path.AltDirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase);
     }
 
     private static void AddSavedPlayerNames(HashSet<string> names, string path)
@@ -700,6 +964,15 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
 
     private WindroseLiveMap? ReadWrsmLiveMapFile()
     {
+        // The plugin's own feed is read by ReadPluginFeed; a stale one must not come back here as live.
+        using (var document = ReadJson(DataPath("wrsm_live_map.json")))
+        {
+            if (document is not null && IsPluginFile(document.RootElement))
+            {
+                return null;
+            }
+        }
+
         var liveMap = ReadLiveMapJson(DataPath("wrsm_live_map.json"));
         if (liveMap is null)
         {
@@ -708,7 +981,7 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
 
         var maxAgeSeconds = Math.Clamp(_config.LiveMapRelay.MaxAgeSeconds, 1, 60);
         if (liveMap.Timestamp is long timestamp &&
-            DateTimeOffset.UtcNow.ToUnixTimeSeconds() - timestamp <= maxAgeSeconds &&
+            _time.GetUtcNow().ToUnixTimeSeconds() - timestamp <= maxAgeSeconds &&
             HasLiveMapEntities(liveMap))
         {
             return liveMap;
@@ -977,7 +1250,7 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
         }
 
         var maxAgeSeconds = Math.Clamp(Math.Max(30, _config.LiveMapRelay.MaxAgeSeconds), 30, 300);
-        var ageSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - timestamp.Value;
+        var ageSeconds = _time.GetUtcNow().ToUnixTimeSeconds() - timestamp.Value;
         return ageSeconds >= 0 && ageSeconds <= maxAgeSeconds;
     }
 
@@ -1051,9 +1324,19 @@ public sealed class WindrosePlusDataFiles : IWindrosePlusDataFiles
     {
         try
         {
-            return File.Exists(path)
-                ? JsonDocument.Parse(File.ReadAllText(path))
-                : null;
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            // Shared with writers and deleters: the plugin replaces its files while WRSM is reading them.
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return JsonDocument.Parse(reader.ReadToEnd());
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {

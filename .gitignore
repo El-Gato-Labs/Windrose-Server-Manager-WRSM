@@ -1,4 +1,4 @@
-﻿# Dependencies
+# Dependencies
 node_modules/
 **/node_modules/
 
@@ -66,4 +66,5 @@ docs/
 tests/
 web/tests/
 web/playwright.config.ts
-web/src/*.test.ts
+web/src/**/*.test.ts
+web/src/test-support/

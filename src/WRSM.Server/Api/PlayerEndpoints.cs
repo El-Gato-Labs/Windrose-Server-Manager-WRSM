@@ -28,13 +28,23 @@ public static class PlayerEndpoints
 
     public static void MapPlayerEndpoints(this IEndpointRouteBuilder app)
     {
+        app.MapGet("/api/v1/players/history", (
+            HttpContext http,
+            WrsmConfig config,
+            SessionStore sessions,
+            CsrfService csrf,
+            PlayerHistoryService history) =>
+            AuthGuards.TryRequireSession(http, config, sessions, csrf, out _, out _)
+                ? Results.Ok(history.Read())
+                : Results.Unauthorized());
+
         app.MapGet("/api/v1/players", async (
             HttpContext http,
             WrsmConfig config,
             SessionStore sessions,
             CsrfService csrf,
             IWindrosePlusDataFiles dataFiles,
-            IWindrosePlusClient windrose,
+            PlayerPresenceService presence,
             CancellationToken ct) =>
         {
             if (!AuthGuards.TryRequireSession(http, config, sessions, csrf, out _, out _))
@@ -45,25 +55,15 @@ public static class PlayerEndpoints
             try
             {
                 var knownPlayers = dataFiles.ReadKnownPlayers();
-                var fileStatus = dataFiles.ReadStatus();
-                var statusTask = ReadStatusOrNullAsync(windrose, config, ct);
-                var livePlayersTask = WindroseLivePlayers.TryReadAsync(
-                    windrose,
-                    ct,
-                    WindrosePlusTimeout.OptionalReadTimeout(config));
-                await Task.WhenAll(statusTask, livePlayersTask);
-
-                var status = await statusTask;
-                var liveRead = await livePlayersTask;
-                var fallbackStatus = fileStatus is { Players.Count: > 0 } ? fileStatus : status;
-                var livePlayers = SelectLivePlayers(liveRead, fileStatus, fallbackStatus, config);
+                var liveRead = await presence.ReadPagePlayersAsync(ct);
+                var livePlayers = liveRead.Players;
                 if (livePlayers.Count > 0)
                 {
                     await dataFiles.RememberPlayersAsync(livePlayers, ct);
                     knownPlayers = dataFiles.ReadKnownPlayers();
                 }
 
-                if (livePlayers.Count == 0 && !liveRead.Available)
+                if (livePlayers.Count == 0 && !liveRead.LiveAvailable && !liveRead.StatusFileFresh)
                 {
                     return knownPlayers.Count > 0
                         ? Results.Ok(BuildPlayerRoster(Array.Empty<WindrosePlayer>(), knownPlayers))
@@ -271,24 +271,6 @@ public static class PlayerEndpoints
         });
     }
 
-    private static async Task<WindroseStatus?> ReadStatusOrNullAsync(
-        IWindrosePlusClient windrose,
-        WrsmConfig config,
-        CancellationToken ct)
-    {
-        try
-        {
-            return await WindrosePlusTimeout.RunAsync(
-                windrose.GetStatusAsync,
-                ct,
-                WindrosePlusTimeout.OptionalReadTimeout(config));
-        }
-        catch (Exception ex) when (WindrosePlusReadFailure.IsDependencyFailure(ex))
-        {
-            return null;
-        }
-    }
-
     private static IReadOnlyList<WindrosePlayer> BuildPlayerRoster(
         IReadOnlyList<WindrosePlayer> livePlayers,
         IReadOnlyList<WindroseKnownPlayer> knownPlayers)
@@ -316,41 +298,6 @@ public static class PlayerEndpoints
         }
 
         return roster;
-    }
-
-    private static IReadOnlyList<WindrosePlayer> SelectLivePlayers(
-        WindroseLivePlayerReadResult liveRead,
-        WindroseStatus? fileStatus,
-        WindroseStatus? fallbackStatus,
-        WrsmConfig config)
-    {
-        if (!liveRead.Available)
-        {
-            return IsFreshStatusTimestamp(fileStatus?.Timestamp, config) && fileStatus is { Players.Count: > 0 }
-                ? fileStatus.Players
-                : Array.Empty<WindrosePlayer>();
-        }
-
-        if (liveRead.Players.Count == 0)
-        {
-            return Array.Empty<WindrosePlayer>();
-        }
-
-        return WindroseLivePlayers.HasFriendlyNames(liveRead.Players)
-            ? liveRead.Players
-            : WindroseLivePlayers.Merge(fallbackStatus?.Players, liveRead.Players);
-    }
-
-    private static bool IsFreshStatusTimestamp(long? timestamp, WrsmConfig config)
-    {
-        if (!timestamp.HasValue)
-        {
-            return false;
-        }
-
-        var maxAgeSeconds = Math.Clamp(Math.Max(30, config.LiveMapRelay.MaxAgeSeconds), 30, 300);
-        var ageSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - timestamp.Value;
-        return ageSeconds >= 0 && ageSeconds <= maxAgeSeconds;
     }
 
     private static async Task<T?> ReadOptionalJsonAsync<T>(HttpContext http, CancellationToken ct)

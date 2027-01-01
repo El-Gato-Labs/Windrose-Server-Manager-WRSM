@@ -7,11 +7,19 @@ public sealed class ServerInventoryService
 {
     private readonly WrsmConfig _config;
     private readonly IServerProcessManager _processes;
+    private readonly ServerOperationStore? _operations;
+    private readonly SemaphoreSlim _configGate = new(1, 1);
 
-    public ServerInventoryService(WrsmConfig config, IServerProcessManager processes)
+    // The operation store lets removal refuse while an operation runs; without it (the store is optional only
+    // for callers that have no operations at all) removal checks nothing but the process.
+    public ServerInventoryService(
+        WrsmConfig config,
+        IServerProcessManager processes,
+        ServerOperationStore? operations = null)
     {
         _config = config;
         _processes = processes;
+        _operations = operations;
     }
 
     public async Task<ServerInventorySnapshot> GetInventoryAsync(CancellationToken cancellationToken = default)
@@ -42,12 +50,24 @@ public sealed class ServerInventoryService
 
     public IReadOnlyList<WrsmManagedServerConfig> GetServers()
     {
-        if (_config.Servers.Count > 0)
+        return GetServers(_config);
+    }
+
+    private static IReadOnlyList<WrsmManagedServerConfig> GetServers(WrsmConfig config)
+    {
+        if (config.Servers.Count > 0)
         {
-            return _config.Servers;
+            return config.Servers;
         }
 
-        return [WrsmConfigStore.CreateManagedServerFromActiveConfig(_config)];
+        return [WrsmConfigStore.CreateManagedServerFromActiveConfig(config)];
+    }
+
+    public WrsmManagedServerConfig? GetActiveServer()
+    {
+        var servers = GetServers();
+        var activeServerId = GetActiveServerId(servers);
+        return servers.FirstOrDefault(server => string.Equals(server.Id, activeServerId, StringComparison.Ordinal));
     }
 
     public WrsmManagedServerConfig? FindServer(string id)
@@ -57,19 +77,32 @@ public sealed class ServerInventoryService
 
     public bool ActivateServer(string id)
     {
-        var server = FindServer(id);
+        return ApplyActivation(_config, id);
+    }
+
+    // A copy of the live config with the server selected, for saving before the selection is applied. Returns
+    // null when the server does not exist. Nothing live changes.
+    public WrsmConfig? StageActivation(string id)
+    {
+        var staged = WrsmConfigStore.Clone(_config);
+        return ApplyActivation(staged, id) ? staged : null;
+    }
+
+    private static bool ApplyActivation(WrsmConfig config, string id)
+    {
+        var server = GetServers(config).FirstOrDefault(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
         if (server is null)
         {
             return false;
         }
 
-        if (_config.Servers.Count == 0)
+        if (config.Servers.Count == 0)
         {
-            _config.Servers.Add(server);
+            config.Servers.Add(server);
         }
 
-        _config.ActiveServerId = server.Id;
-        WrsmConfigStore.SyncActiveServerToLegacyConfig(_config, server);
+        config.ActiveServerId = server.Id;
+        WrsmConfigStore.SyncActiveServerToLegacyConfig(config, server);
         return true;
     }
 
@@ -91,104 +124,254 @@ public sealed class ServerInventoryService
         return true;
     }
 
+    // Edits of the server list are staged on a copy, saved, and only then applied to the live config, so one request
+    // at a time goes through that sequence: a second one would stage from a list that is about to change and could
+    // save over (or roll back to) the result of the first. Dispose the lease to release the gate.
+    public async Task<IDisposable> AcquireConfigGateAsync(CancellationToken cancellationToken)
+    {
+        await _configGate.WaitAsync(cancellationToken);
+        return new GateLease(_configGate);
+    }
+
+    // The live config gets the server directly. Callers that save the config stage the registration first.
     public ServerRegistrationResult RegisterServer(
         string name,
         string installDir,
         bool activate,
         out WrsmManagedServerConfig? server)
     {
-        server = null;
-        var normalizedInstallDir = WrsmConfigStore.NormalizePath(installDir);
-        var id = WrsmConfigStore.CreateServerId(normalizedInstallDir);
-        if (GetServers().Any(existing =>
-                string.Equals(existing.Id, id, StringComparison.Ordinal) ||
-                string.Equals(
-                    WrsmConfigStore.NormalizePath(existing.InstallDir),
-                    normalizedInstallDir,
-                    StringComparison.OrdinalIgnoreCase)))
+        server = CreateRegistration(_config, name, installDir);
+        if (server is null)
         {
             return ServerRegistrationResult.Duplicate;
         }
 
-        if (_config.Servers.Count == 0)
+        ApplyRegistration(_config, server, activate);
+        return ServerRegistrationResult.Registered;
+    }
+
+    // A copy of the live config with the server registered, for saving before the registration is applied. Nothing
+    // live changes. A registration that duplicates an existing server has no staged config.
+    public StagedRegistration StageRegistration(string name, string installDir, bool activate)
+    {
+        var staged = WrsmConfigStore.Clone(_config);
+        var server = CreateRegistration(staged, name, installDir);
+        if (server is null)
         {
-            var migrated = WrsmConfigStore.CreateManagedServerFromActiveConfig(_config);
-            if (!string.IsNullOrWhiteSpace(migrated.InstallDir) &&
-                !string.Equals(
-                    WrsmConfigStore.NormalizePath(migrated.InstallDir),
-                    normalizedInstallDir,
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                _config.Servers.Add(migrated);
-            }
+            return new StagedRegistration(ServerRegistrationResult.Duplicate, null, null, activate);
         }
 
-        server = new WrsmManagedServerConfig
+        ApplyRegistration(staged, server, activate);
+        return new StagedRegistration(ServerRegistrationResult.Registered, staged, server, activate);
+    }
+
+    // Applies a registration that was staged and saved to the live config. The folder may have been registered by
+    // someone else since the staging; that is reported as a duplicate and nothing is added twice.
+    public ServerRegistrationResult CommitRegistration(StagedRegistration staged)
+    {
+        if (staged.Server is null)
+        {
+            return ServerRegistrationResult.Duplicate;
+        }
+
+        if (IsRegistered(_config, staged.Server.Id, WrsmConfigStore.NormalizePath(staged.Server.InstallDir)))
+        {
+            return ServerRegistrationResult.Duplicate;
+        }
+
+        ApplyRegistration(_config, WrsmConfigStore.Clone(staged.Server), staged.Activate);
+        return ServerRegistrationResult.Registered;
+    }
+
+    // Whether committing the registration would change which server is selected.
+    public bool RegistrationChangesSelection(StagedRegistration staged)
+    {
+        return staged.Config is not null &&
+            !string.Equals(GetActiveServer()?.Id, staged.Config.ActiveServerId, StringComparison.Ordinal);
+    }
+
+    private static bool IsRegistered(WrsmConfig config, string id, string normalizedInstallDir)
+    {
+        return GetServers(config).Any(existing =>
+            string.Equals(existing.Id, id, StringComparison.Ordinal) ||
+            string.Equals(
+                WrsmConfigStore.NormalizePath(existing.InstallDir),
+                normalizedInstallDir,
+                StringComparison.OrdinalIgnoreCase));
+    }
+
+    // Null when a server is already registered for the folder.
+    private static WrsmManagedServerConfig? CreateRegistration(WrsmConfig config, string name, string installDir)
+    {
+        var normalizedInstallDir = WrsmConfigStore.NormalizePath(installDir);
+        var id = WrsmConfigStore.CreateServerId(normalizedInstallDir);
+        if (IsRegistered(config, id, normalizedInstallDir))
+        {
+            return null;
+        }
+
+        return new WrsmManagedServerConfig
         {
             Id = id,
             Name = string.IsNullOrWhiteSpace(name) ? WrsmConfigStore.DefaultServerName(normalizedInstallDir) : name.Trim(),
             InstallDir = normalizedInstallDir,
             GameLauncher = GuessGameLauncher(normalizedInstallDir),
-            WindrosePlusLauncher = GuessWindrosePlusLauncher(normalizedInstallDir),
-            WindrosePlusBaseUrl = _config.WindrosePlus.BaseUrl,
-            RconPassword = _config.WindrosePlus.RconPassword
+            WindrosePlusLauncher = WrsmConfigStore.GuessWindrosePlusLauncher(normalizedInstallDir),
+            WindrosePlusBaseUrl = config.WindrosePlus.BaseUrl,
+            RconPassword = config.WindrosePlus.RconPassword
         };
-        _config.Servers.Add(server);
-
-        if (activate || string.IsNullOrWhiteSpace(_config.ActiveServerId))
-        {
-            _config.ActiveServerId = server.Id;
-            WrsmConfigStore.SyncActiveServerToLegacyConfig(_config, server);
-        }
-
-        return ServerRegistrationResult.Registered;
     }
 
-    public async Task<ServerRemovalResult> RemoveServerAsync(
+    private static void ApplyRegistration(WrsmConfig config, WrsmManagedServerConfig server, bool activate)
+    {
+        if (config.Servers.Count == 0)
+        {
+            var migrated = WrsmConfigStore.CreateManagedServerFromActiveConfig(config);
+            if (!string.IsNullOrWhiteSpace(migrated.InstallDir) &&
+                !string.Equals(
+                    WrsmConfigStore.NormalizePath(migrated.InstallDir),
+                    server.InstallDir,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                config.Servers.Add(migrated);
+            }
+        }
+
+        config.Servers.Add(server);
+
+        if (activate || string.IsNullOrWhiteSpace(config.ActiveServerId))
+        {
+            config.ActiveServerId = server.Id;
+            WrsmConfigStore.SyncActiveServerToLegacyConfig(config, server);
+        }
+    }
+
+    // Whether the selected server may be changed (switched away from or removed) right now. Windrose runs one server per
+    // PC and the automation follows the selection, so only a server that is known to be stopped, with no operation
+    // running against it, may be changed: Starting, Stopping and Running count as busy, and so does Unknown (a server
+    // that cannot be told apart from a stopped one, for instance one running under another account). A caller that
+    // holds the operation slot itself passes operationHeldByCaller so its own slot does not count.
+    public async Task<ServerChangeBlock> CheckActiveServerIdleAsync(
+        bool operationHeldByCaller,
+        CancellationToken cancellationToken)
+    {
+        if (!operationHeldByCaller && IsOperationActive())
+        {
+            return ServerChangeBlock.OperationInProgress;
+        }
+
+        ManagedProcessSnapshot game;
+        try
+        {
+            game = await _processes.GetProcessAsync(ManagedProcessKind.Game, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return ServerChangeBlock.ProbeFailed;
+        }
+
+        return game.State switch
+        {
+            ManagedProcessState.Stopped => ServerChangeBlock.None,
+            ManagedProcessState.Unknown => ServerChangeBlock.StateUnknown,
+            _ => ServerChangeBlock.ServerBusy
+        };
+    }
+
+    // Why a server may not be removed right now, or null when it may. Removing a server re-points the selection when it
+    // is the active one, so an operation (restart, update, restore) running against the selected install blocks removing
+    // any server, and a selected server that is not known to be stopped cannot be removed at all. An operation the caller
+    // holds itself (operationHeldByCaller) is not counted.
+    public async Task<ServerRemovalResult?> CheckRemovalAsync(
         string id,
+        bool operationHeldByCaller,
         CancellationToken cancellationToken = default)
     {
-        var servers = GetServers().ToList();
+        var servers = GetServers();
         var server = servers.FirstOrDefault(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
         if (server is null)
         {
             return ServerRemovalResult.NotFound;
         }
 
-        var active = string.Equals(server.Id, GetActiveServerId(servers), StringComparison.Ordinal);
-        if (active)
+        if (!operationHeldByCaller && IsOperationActive())
         {
-            var game = await _processes.GetProcessAsync(ManagedProcessKind.Game, cancellationToken);
-            if (game.State == ManagedProcessState.Running)
+            return ServerRemovalResult.OperationInProgress;
+        }
+
+        if (!string.Equals(server.Id, GetActiveServerId(_config, servers), StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var block = await CheckActiveServerIdleAsync(operationHeldByCaller: true, cancellationToken);
+        if (block != ServerChangeBlock.None)
+        {
+            return block switch
             {
-                return ServerRemovalResult.ActiveServerRunning;
-            }
+                ServerChangeBlock.StateUnknown => ServerRemovalResult.ActiveServerStateUnknown,
+                ServerChangeBlock.ProbeFailed => ServerRemovalResult.StateProbeFailed,
+                _ => ServerRemovalResult.ActiveServerRunning
+            };
         }
 
-        if (_config.Servers.Count == 0)
+        // The probe takes time; an operation may have started meanwhile.
+        return !operationHeldByCaller && IsOperationActive() ? ServerRemovalResult.OperationInProgress : null;
+    }
+
+    // A copy of the live config without the server, for saving before the removal is applied. Returns null when the
+    // server does not exist. Nothing live changes.
+    public WrsmConfig? StageRemoval(string id)
+    {
+        var staged = WrsmConfigStore.Clone(_config);
+        return ApplyRemoval(staged, id) ? staged : null;
+    }
+
+    // Applies a removal that was staged and saved to the live config.
+    public bool RemoveServer(string id)
+    {
+        return ApplyRemoval(_config, id);
+    }
+
+    private static bool ApplyRemoval(WrsmConfig config, string id)
+    {
+        var servers = GetServers(config).ToList();
+        var server = servers.FirstOrDefault(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
+        if (server is null)
         {
-            _config.Servers.AddRange(servers);
+            return false;
         }
 
-        _config.Servers.RemoveAll(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
+        var active = string.Equals(server.Id, GetActiveServerId(config, servers), StringComparison.Ordinal);
+        if (config.Servers.Count == 0)
+        {
+            config.Servers.AddRange(servers);
+        }
+
+        config.Servers.RemoveAll(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
         if (!active)
         {
-            return ServerRemovalResult.Removed;
+            return true;
         }
 
-        var next = _config.Servers.FirstOrDefault();
+        var next = config.Servers.FirstOrDefault();
         if (next is not null)
         {
-            _config.ActiveServerId = next.Id;
-            WrsmConfigStore.SyncActiveServerToLegacyConfig(_config, next);
-            return ServerRemovalResult.Removed;
+            config.ActiveServerId = next.Id;
+            WrsmConfigStore.SyncActiveServerToLegacyConfig(config, next);
+            return true;
         }
 
-        _config.ActiveServerId = "";
-        _config.Operations.GameDirectory = "";
-        _config.Operations.GameLauncher = "";
-        _config.Operations.WindrosePlusLauncher = "";
-        return ServerRemovalResult.Removed;
+        config.ActiveServerId = "";
+        config.Operations.GameDirectory = "";
+        config.Operations.GameLauncher = "";
+        config.Operations.WindrosePlusLauncher = "";
+        return true;
+    }
+
+    private bool IsOperationActive()
+    {
+        return _operations?.GetState().ActiveOperation is not null;
     }
 
     private static ManagedProcessSnapshot UnknownProcess(ManagedProcessKind kind, string detail)
@@ -196,14 +379,40 @@ public sealed class ServerInventoryService
         return new ManagedProcessSnapshot(kind, ManagedProcessState.Unknown, null, detail);
     }
 
+    // The id of the selected server in the live config, with the same fallbacks the inventory uses.
+    public static string ResolveActiveServerId(WrsmConfig config)
+    {
+        return GetActiveServerId(config, GetServers(config));
+    }
+
     private string GetActiveServerId(IReadOnlyList<WrsmManagedServerConfig> servers)
     {
-        if (servers.Any(server => string.Equals(server.Id, _config.ActiveServerId, StringComparison.Ordinal)))
+        return GetActiveServerId(_config, servers);
+    }
+
+    private static string GetActiveServerId(WrsmConfig config, IReadOnlyList<WrsmManagedServerConfig> servers)
+    {
+        if (servers.Any(server => string.Equals(server.Id, config.ActiveServerId, StringComparison.Ordinal)))
         {
-            return _config.ActiveServerId;
+            return config.ActiveServerId;
         }
 
         return servers.FirstOrDefault()?.Id ?? "";
+    }
+
+    private sealed class GateLease : IDisposable
+    {
+        private SemaphoreSlim? _gate;
+
+        public GateLease(SemaphoreSlim gate)
+        {
+            _gate = gate;
+        }
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _gate, null)?.Release();
+        }
     }
 
     private bool HasWindrosePlus(WrsmManagedServerConfig server)
@@ -224,17 +433,6 @@ public sealed class ServerInventoryService
         };
 
         return candidates.FirstOrDefault(File.Exists) ?? candidates[0];
-    }
-
-    private static string GuessWindrosePlusLauncher(string installDir)
-    {
-        var candidates = new[]
-        {
-            Path.Combine(installDir, "windrose_plus", "server", "start_windrose_plus.bat"),
-            Path.Combine(installDir, "WindrosePlus", "start_windrose_plus.bat")
-        };
-
-        return candidates.FirstOrDefault(File.Exists) ?? "";
     }
 }
 
@@ -289,5 +487,26 @@ public enum ServerRemovalResult
 {
     Removed,
     NotFound,
-    ActiveServerRunning
+    ActiveServerRunning,
+    ActiveServerStateUnknown,
+    StateProbeFailed,
+    OperationInProgress
 }
+
+// Why the selected server cannot be switched away from or removed right now.
+public enum ServerChangeBlock
+{
+    None,
+    OperationInProgress,
+    ServerBusy,
+    StateUnknown,
+    ProbeFailed
+}
+
+// A registration prepared on a copy of the config: Config is that copy (null for a duplicate) and Server the entry that
+// was added to it. Committing applies the same entry to the live config once the copy has been saved.
+public sealed record StagedRegistration(
+    ServerRegistrationResult Result,
+    WrsmConfig? Config,
+    WrsmManagedServerConfig? Server,
+    bool Activate);
