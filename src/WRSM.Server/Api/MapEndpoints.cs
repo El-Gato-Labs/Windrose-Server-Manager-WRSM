@@ -501,7 +501,9 @@ public static class MapEndpoints
             new WindroseLiveMap(
                 map.Players,
                 map.Mobs,
-                WindroseMapPointMerger.Merge(map.PointsOfInterest, staticPoints),
+                WindroseMapPointMerger.Merge(
+                    map.PointsOfInterest.Where(point => !IsSavedFastTravel(point, staticPoints)).ToArray(),
+                    staticPoints),
                 map.Timestamp)
             {
                 Nodes = map.Nodes
@@ -509,6 +511,18 @@ public static class MapEndpoints
             true,
             source,
             plugin);
+    }
+
+    // The live feed and the save both report a bell, a little apart. The saved one is used: its name does not depend on
+    // which bells happen to be loaded.
+    private static bool IsSavedFastTravel(WindroseMapPoint point, IReadOnlyList<WindroseMapPoint> staticPoints)
+    {
+        const double sameBellDistance = 500;
+        return IsFastTravel(point.Kind) &&
+               staticPoints.Any(saved =>
+                   IsFastTravel(saved.Kind) &&
+                   Math.Abs(saved.X - point.X) <= sameBellDistance &&
+                   Math.Abs(saved.Y - point.Y) <= sameBellDistance);
     }
 
     private static bool HasLiveMapEntities(WindroseLiveMap? live)

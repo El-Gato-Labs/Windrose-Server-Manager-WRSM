@@ -146,7 +146,8 @@ const LOCATION_ICON_ENTRIES: ActorIconEntry[] = [
   { terms: ['treasure grave', 'grave treasure'], icon: 'map/t_iconpoi_deathpoint.png' },
   { terms: ['dead mans chest', 'dead man chest'], icon: 'map/t_iconpoi_skull.png' },
   { terms: ['undead'], icon: 'map/t_mapicon_undeads.png' },
-  { terms: ['merchant reef', 'shipwreck', 'reef'], icon: 'map/t_iconpoi_shipwreck.png' },
+  { terms: ['merchant reef', 'wreck', 'reef'], icon: 'map/t_iconpoi_shipwreck.png' },
+  { terms: ['crypt'], icon: 'map/t_mapicon_dungeon_03.png' },
   { terms: ['senkamati', 'corrupted'], icon: 'map/t_mapicon_corrupted.png' },
   { terms: ['blackbeard'], icon: 'map/t_mapicon_blackbeard.png' },
   { terms: ['smuggler camp', 'traveller treasure', 'traveler treasure'], icon: 'map/t_iconpoi_camp_smuggler.png' },
@@ -1251,7 +1252,7 @@ function renderMapSurface(
       return;
     }
 
-    const markers = Array.from(surface.querySelectorAll<HTMLElement>('.map-marker'));
+    const markers = Array.from(surface.querySelectorAll<HTMLElement>('.map-marker:not([hidden])'));
     const index = markers.indexOf(marker);
     let next: HTMLElement | undefined;
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
@@ -1343,7 +1344,19 @@ function placeMapMarker(
 ): void {
   // A downed player is told apart by the label as well as by the colour.
   const down = point.kind === 'player' && point.alive === false;
-  const label = `${point.name}${down ? ' (down)' : ''} ${pointCoordinates(point)}`;
+  const screen = worldToScreen(orientation, point.x, point.y);
+  const left = viewBounds
+    ? ((screen.u - viewBounds.minX) / (viewBounds.maxX - viewBounds.minX)) * 100
+    : 50 + screen.u / 20;
+  const top = viewBounds
+    ? ((screen.v - viewBounds.minY) / (viewBounds.maxY - viewBounds.minY)) * 100
+    : 50 - screen.v / 20;
+  // Only a player is worth a mark at the edge; anything else there would look like it stands at the edge.
+  const outside = left < 0 || left > 100 || top < 0 || top > 100;
+  const pinned = outside && point.kind === 'player';
+  marker.hidden = outside && !pinned;
+  marker.classList.toggle('map-marker--outside', pinned);
+  const label = `${point.name}${down ? ' (down)' : ''}${pinned ? ' (outside this view)' : ''} ${pointCoordinates(point)}`;
   marker.setAttribute('title', label);
   marker.setAttribute('aria-label', label);
   marker.setAttribute('data-label', point.name);
@@ -1360,15 +1373,8 @@ function placeMapMarker(
     marker.style.setProperty('--map-marker-icon-size', `${size}px`);
   }
 
-  const screen = worldToScreen(orientation, point.x, point.y);
-  const left = viewBounds
-    ? ((screen.u - viewBounds.minX) / (viewBounds.maxX - viewBounds.minX)) * 100
-    : 50 + screen.u / 20;
-  const top = viewBounds
-    ? ((screen.v - viewBounds.minY) / (viewBounds.maxY - viewBounds.minY)) * 100
-    : 50 - screen.v / 20;
-  marker.style.left = `${Math.max(1.5, Math.min(98.5, left))}%`;
-  marker.style.top = `${Math.max(1.5, Math.min(98.5, top))}%`;
+  marker.style.left = `${pinned ? Math.max(1.5, Math.min(98.5, left)) : left}%`;
+  marker.style.top = `${pinned ? Math.max(1.5, Math.min(98.5, top)) : top}%`;
 }
 
 function renderMapMarkers(
@@ -1420,7 +1426,7 @@ function renderMapMarkers(
     placeMapMarker(marker, point, orientation, viewBounds, iconSize);
   }
 
-  const current = Array.from(surface.querySelectorAll<HTMLElement>('.map-marker'));
+  const current = Array.from(surface.querySelectorAll<HTMLElement>('.map-marker:not([hidden])'));
   setRovingMarker(surface, current.find((marker) => marker.dataset.markerKey === state.rovingKey) ?? current[0]);
 
   if (visiblePoints.length === 0) {
@@ -1749,6 +1755,10 @@ function storedPointKey(point: LayerPoint): string {
   ].join(':');
 }
 
+function isMovingKind(kind: LayerKind): boolean {
+  return kind === 'ship' || kind === 'mob';
+}
+
 function mergeStoredLayerPoints(previous: StoredLayerPoint[], incoming: LayerPoint[], now: number): StoredLayerPoint[] {
   const players = incoming
     .filter((point) => point.kind === 'player')
@@ -1772,6 +1782,10 @@ function mergeStoredLayerPoints(previous: StoredLayerPoint[], incoming: LayerPoi
     });
   }
 
+  const incomingMovers = new Set(incomingActors
+    .filter((point) => isMovingKind(point.kind))
+    .map((point) => `${point.kind}:${point.key}`));
+
   const likelyPartialActorSnapshot = previousActors.length >= ACTOR_PARTIAL_BASELINE &&
     incomingActors.length < previousActors.length * ACTOR_PARTIAL_RATIO;
 
@@ -1780,9 +1794,8 @@ function mergeStoredLayerPoints(previous: StoredLayerPoint[], incoming: LayerPoi
       continue;
     }
 
-    if (!likelyPartialActorSnapshot &&
-      previousPoint.kind === 'ship' &&
-      incomingActors.some((point) => point.kind === 'ship' && point.key === previousPoint.key)) {
+    // It moved, so its last position is not kept: that would show it twice, once where it no longer is.
+    if (!likelyPartialActorSnapshot && incomingMovers.has(`${previousPoint.kind}:${previousPoint.key}`)) {
       continue;
     }
 
