@@ -108,70 +108,85 @@ type ActorIconEntry = {
 };
 
 const FAST_TRAVEL_ICON_PATH = 'map/t_iconpoi_fasttravel.png';
-const SHIP_ICON_PATH = 'map/t_mapicon_ship.png';
-const BOAT_ICON_PATH = 'map/t_mapicon_boat.png';
+const TOWN_ICON_PATH = 'map/t_mapicon_settlement.png';
+const UNKNOWN_LOCATION_ICON_PATH = 'map/t_iconpoi_unrecognized.png';
 
+// The first entry with a matching term wins, so the specific ones come first.
 const SHIP_ICON_ENTRIES: ActorIconEntry[] = [
-  { terms: ['shallowboat', 'rowboat', 'longboat', 'boat', 'raft'], icon: BOAT_ICON_PATH },
-  { terms: ['blackbeardfrigate', 'blackbeardbrig', 'blackbeardketch'], icon: SHIP_ICON_PATH },
-  { terms: ['brethrenfrigate', 'brethrenbrig', 'brethrenketch'], icon: SHIP_ICON_PATH },
-  { terms: ['brigantine', 'galleon', 'galeon', 'frigate', 'merchant', 'royal', 'brig', 'ketch'], icon: SHIP_ICON_PATH }
+  { terms: ['shallowboat', 'rowboat', 'longboat', 'boat', 'raft'], icon: 'map/t_mapicon_boat.png' },
+  { terms: ['brigantine', 'galleon', 'galeon', 'merchant', 'royal', 'sloop', 'schooner'], icon: 'map/t_mapicon_ship.png' },
+  { terms: ['blackbeardfrigate', 'frigateblackbeard'], icon: 'ships/ship-frigate-blackbeard.webp' },
+  { terms: ['brethrenfrigate', 'frigatebrethren'], icon: 'ships/ship-frigate-brethren.webp' },
+  { terms: ['blackbeardketch', 'ketchblackbeard'], icon: 'ships/ship-ketch-blackbeard.webp' },
+  { terms: ['brethrenketch', 'ketchbrethren'], icon: 'ships/ship-ketch-brethren.webp' },
+  { terms: ['blackbeardbrig', 'brigblackbeard'], icon: 'ships/ship-brig-blackbeard.webp' },
+  { terms: ['brethrenbrig', 'brigbrethren'], icon: 'ships/ship-brig-brethren.webp' },
+  { terms: ['frigate'], icon: 'ships/ship-frigate.webp' },
+  { terms: ['ketch'], icon: 'ships/ship-ketch.webp' },
+  { terms: ['brig'], icon: 'ships/ship-brig.webp' }
 ];
 
 const CREATURE_ICON_ENTRIES: ActorIconEntry[] = [
-  { terms: ['armoreddrowned', 'drownedarmored'], icon: 'creatures/drowned-armored.webp' },
-  { terms: ['swollendrowned', 'drownedspitter'], icon: 'creatures/drowned-spitter.webp' },
-  { terms: ['thornfiddler', 'crabdrowned'], icon: 'creatures/crab-drowned.webp' },
-  { terms: ['plagueberserker'], icon: 'creatures/plague-berserker.webp' },
-  { terms: ['plaguecrocodile'], icon: 'creatures/plague-crocodile.webp' },
-  { terms: ['plaguehunter'], icon: 'creatures/plague-hunter.webp' },
-  { terms: ['plaguethrall'], icon: 'creatures/plague-thrall.webp' },
-  { terms: ['plaguewarrior'], icon: 'creatures/plague-warrior.webp' },
-  { terms: ['plaguewitch'], icon: 'creatures/plague-witch.webp' },
-  { terms: ['senkamaticorruptedregularshamanhealer', 'shamanhealer'], icon: 'creatures/senkamati-corrupted-regular-shaman-healer.webp' },
-  { terms: ['alphawolf'], icon: 'creatures/alphawolf.webp' },
-  { terms: ['azure dodo', 'azuredodo', 'dodoazure'], icon: 'creatures/dodoazure.webp' },
-  { terms: ['chargingboar', 'boarcharger'], icon: 'creatures/boarcharger.webp' },
-  { terms: ['savageboar', 'boarmega'], icon: 'creatures/boarmega.webp' },
-  { terms: ['nannygoat', 'goatfemale'], icon: 'creatures/goatfemale.webp' },
-  { terms: ['goatleader'], icon: 'creatures/goatleader.webp' },
-  { terms: ['crocodile'], icon: 'creatures/crocodile.webp' },
-  { terms: ['drowned'], icon: 'creatures/drowned.webp' },
-  { terms: ['dodof', 'dodo'], icon: 'creatures/dodo.webp' },
-  { terms: ['boarf', 'sow'], icon: 'creatures/boarf.webp' },
-  { terms: ['boar'], icon: 'creatures/boar.webp' },
-  { terms: ['goat'], icon: 'creatures/goat.webp' },
-  { terms: ['crab'], icon: 'creatures/crab.webp' },
-  { terms: ['wolf'], icon: 'creatures/wolf.webp' }
+  { terms: ['blackbeard', 'regularsailor'], icon: 'map/t_mapicon_blackbeard.png' },
+  { terms: ['drowned', 'thornfiddler', 'undead', 'skeleton'], icon: 'map/t_mapicon_undeads.png' },
+  { terms: ['plague'], icon: 'map/t_iconpoi_corruption.png' },
+  { terms: ['senkamati', 'corrupted', 'shamanhealer'], icon: 'map/t_mapicon_corrupted.png' },
+  { terms: ['vendorbaker', 'baker'], icon: 'map/t_mapicon_vendor_baker.png' },
+  { terms: ['vendorshipwright', 'shipwright'], icon: 'map/t_mapicon_vendor_shipwright.png' },
+  { terms: ['vendorworkers', 'recruiter'], icon: 'map/t_mapicon_vendor_workers.png' },
+  { terms: ['vendorstuff'], icon: 'map/t_mapicon_vendor_stuff.png' },
+  { terms: ['vendor', 'trader'], icon: 'map/t_mapicon_vendor_general.png' },
+  { terms: ['musketeer', 'grenadier', 'sergeant', 'npc', 'villager'], icon: 'map/t_mapicon_npc.png' },
+  { terms: ['wolf', 'dodo', 'boar', 'sow', 'goat', 'crocodile', 'crab'], icon: 'map/t_iconpoi_animals.png' }
 ];
 
 const LOCATION_ICON_ENTRIES: ActorIconEntry[] = [
-  { terms: ['blackbeard crew', 'treasure map'], icon: 'map/t_iconpoi_quest.png' },
-  { terms: ['ransacked blackbeard pirate camp', 'pirate beach camp', 'blackbeard camp', 'wolf camp', 'prison camp'], icon: 'map/t_iconpoi_coastalcamp.png' },
-  { terms: ['traveller treasure', 'traveler treasure', 'smuggler camp'], icon: 'map/t_iconpoi_camp_smuggler.png' },
-  { terms: ['grave treasure', 'dead mans chest', 'dead man chest'], icon: 'map/t_iconpoi_mystery.png' },
-  { terms: ['merchant reef', 'undead reef', 'shipwreck', 'reefs', 'reef'], icon: 'map/t_iconpoi_shipwreck.png' },
-  { terms: ['panno ruins', 'panno'], icon: 'map/t_mapicon_pannoruins.png' },
+  { terms: ['treasure map'], icon: 'items/new/t_itemicon_loot_misc_piratemap_t1.webp' },
+  { terms: ['blackbeard crew'], icon: 'map/t_iconpoi_quest.png' },
+  { terms: ['treasure grave', 'grave treasure'], icon: 'map/t_iconpoi_deathpoint.png' },
+  { terms: ['dead mans chest', 'dead man chest'], icon: 'map/t_iconpoi_skull.png' },
+  { terms: ['undead'], icon: 'map/t_mapicon_undeads.png' },
+  { terms: ['merchant reef', 'shipwreck', 'reef'], icon: 'map/t_iconpoi_shipwreck.png' },
+  { terms: ['senkamati', 'corrupted'], icon: 'map/t_mapicon_corrupted.png' },
+  { terms: ['blackbeard'], icon: 'map/t_mapicon_blackbeard.png' },
+  { terms: ['smuggler camp', 'traveller treasure', 'traveler treasure'], icon: 'map/t_iconpoi_camp_smuggler.png' },
+  { terms: ['panno'], icon: 'map/t_mapicon_pannoruins.png' },
   { terms: ['stargazer'], icon: 'map/t_mapicon_stargazertower.png' },
+  { terms: ['defence', 'defense', 'fortress', 'fort'], icon: 'map/t_iconpoi_fort.png' },
+  { terms: ['buccaneer hut'], icon: 'map/t_mapicon_hut_02.png' },
+  { terms: ['storage'], icon: 'map/t_mapicon_outpost_01.png' },
   { terms: ['buccaneer'], icon: 'map/t_mapicon_buccaneers.png' },
   { terms: ['brethren'], icon: 'map/t_mapicon_brethren.png' },
   { terms: ['smuggler'], icon: 'map/t_mapicon_smugglers.png' },
+  { terms: ['fisherman'], icon: 'map/t_mapicon_npc.png' },
   { terms: ['outpost'], icon: 'map/t_mapicon_outpost_02.png' },
   { terms: ['camp', 'enemy'], icon: 'map/t_iconpoi_coastalcamp.png' },
   { terms: ['trial', 'circle'], icon: 'map/t_mapicon_dungeon_03.png' },
+  { terms: ['dungeon vase'], icon: 'map/t_iconpoi_mystery.png' },
   { terms: ['dungeon'], icon: 'map/t_mapicon_dungeon_04.png' },
-  { terms: ['fire bowl', 'fire sanctuary', 'sanctuary'], icon: 'map/t_mapicon_firebowl.png' },
+  { terms: ['fire bowl', 'sanctuary'], icon: 'map/t_mapicon_firebowl.png' },
   { terms: ['boss arena', 'ancient temple'], icon: 'map/t_iconpoi_bossarena.png' },
   { terms: ['farm', 'field'], icon: 'map/t_iconpoi_farm.png' },
   { terms: ['cave'], icon: 'map/t_iconpoi_cave.png' },
   { terms: ['altar', 'sacrificial', 'sacrifice'], icon: 'map/t_mapicon_altar_02.png' },
+  { terms: ['habitable'], icon: 'map/t_iconpoi_camp_player.png' },
   { terms: ['table'], icon: 'map/t_mapicon_table.png' },
   { terms: ['pool'], icon: 'map/t_mapicon_pool.png' },
   { terms: ['hut'], icon: 'map/t_iconpoi_hut.png' },
+  { terms: ['quarry'], icon: 'map/t_iconpoi_mine.png' },
   { terms: ['mine'], icon: 'map/t_mapicon_mine.png' },
   { terms: ['treasure'], icon: 'map/t_iconpoi_treasure.png' },
+  { terms: ['battle ruin'], icon: 'map/t_mapicon_ruins_02.png' },
   { terms: ['ruin'], icon: 'map/t_iconpoi_ruin.png' },
-  { terms: ['location'], icon: 'map/t_iconpoi_unrecognized.png' }
+  { terms: ['village', 'civilian'], icon: 'map/t_mapicon_civilians.png' },
+  { terms: ['town', 'settlement'], icon: 'map/t_mapicon_settlement.png' }
+];
+
+// For a resource the catalog does not know. These are whole words: "ore" is also part of "shore" and "store".
+const RESOURCE_ICON_ENTRIES: ActorIconEntry[] = [
+  { terms: ['ore', 'mineral', 'rock', 'stone', 'vein'], icon: 'map/t_iconpoi_ore.png' },
+  { terms: ['plant', 'bush', 'shrub', 'herb', 'flower', 'tree'], icon: 'map/t_iconpoi_plants.png' },
+  { terms: ['food', 'fruit', 'meat', 'fish'], icon: 'map/t_iconpoi_food.png' }
 ];
 
 function pointCoordinates(point: LayerPoint): string {
@@ -275,12 +290,18 @@ function resolveIconUrl(kind: LayerKind, name: string): string | null {
     }
   }
 
+  if (kind === 'resource') {
+    const words = normalized.split(' ');
+    const generic = RESOURCE_ICON_ENTRIES.find((entry) => entry.terms.some((term) => words.includes(term)));
+    return generic ? iconUrl(generic.icon) : null;
+  }
+
   return null;
 }
 
 function resolveActorIconUrl(kind: LayerKind, name: string): string | null {
   if (kind === 'fast-travel') {
-    return iconUrl(FAST_TRAVEL_ICON_PATH);
+    return iconUrl(normalizeEntityText(name).startsWith('faction town') ? TOWN_ICON_PATH : FAST_TRAVEL_ICON_PATH);
   }
 
   const entries = kind === 'ship'
@@ -307,7 +328,7 @@ function resolveActorIconUrl(kind: LayerKind, name: string): string | null {
     return iconUrl(match.icon);
   }
 
-  return kind === 'location' ? iconUrl('map/t_iconpoi_unrecognized.png') : null;
+  return kind === 'location' ? iconUrl(UNKNOWN_LOCATION_ICON_PATH) : null;
 }
 
 function usesLargeWorldCoordinates(map: MapState): boolean {
@@ -1334,7 +1355,9 @@ function placeMapMarker(
   }
 
   if (point.iconUrl) {
-    marker.style.setProperty('--map-marker-icon-size', `${iconSize}px`);
+    // Ship pictures are detailed drawings, which say nothing at the size of the plain symbols.
+    const size = point.iconUrl.includes('/ships/') ? iconSize * 2 : iconSize;
+    marker.style.setProperty('--map-marker-icon-size', `${size}px`);
   }
 
   const screen = worldToScreen(orientation, point.x, point.y);
@@ -1486,7 +1509,7 @@ function mapStructureSignature(map: MapState): string {
 }
 
 function isVesselActorName(normalizedName: string): boolean {
-  return /\b(?:brig|ketch|sloop|shallow\s*boat|row\s*boat|long\s*boat|boat|raft|frigate|galleon|schooner)\b/.test(normalizedName);
+  return /\b(?:brig|ketch|sloop|shallow\s*boat|row\s*boat|long\s*boat|boat|raft|frigate|brigantine|galleon|galeon|schooner)\b/.test(normalizedName);
 }
 
 function isLooseMapActorName(normalizedName: string): boolean {
@@ -1505,12 +1528,7 @@ function creatureDisplayName(rawName: string): string | null {
     compact.includes('mortarjoe') ||
     compact.includes('galenskelton') ||
     compact.includes('galenskeleton') ||
-    compact.includes('blackbeardregularsailor') ||
-    compact === 'regularsailor' ||
-    compact === 'employee' ||
-    compact === 'musketeer' ||
-    compact === 'grenadier' ||
-    compact === 'sergeant') {
+    compact === 'employee') {
     return null;
   }
 
@@ -1523,6 +1541,11 @@ function creatureDisplayName(rawName: string): string | null {
 }
 
 function normalizeLayerKind(kind: string, name = ''): LayerKind {
+  // A place keeps its kind whatever its name says: "Dead Man's Chest" is not loose loot.
+  if (kind.toLowerCase() === 'location') {
+    return 'location';
+  }
+
   const normalizedName = normalizeEntityText(name);
   const compactName = normalizedName.replace(/\s+/g, '');
   if (/(?:rich|poor)?\d*cm[a-z]?(?:copper|iron)$/.test(compactName) ||

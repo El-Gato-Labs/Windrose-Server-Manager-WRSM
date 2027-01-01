@@ -140,7 +140,9 @@ New-Item -ItemType Directory -Path $stagingRoot | Out-Null
 Get-ChildItem -LiteralPath $publishDir -Force | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $stagingRoot -Recurse -Force
 }
-Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination $stagingRoot -Force
+foreach ($document in @("README.md", "LICENSE", "NOTICE")) {
+    Copy-Item -LiteralPath (Join-Path $repoRoot $document) -Destination $stagingRoot -Force
+}
 
 $installerTarget = Join-Path $stagingRoot "installer"
 New-Item -ItemType Directory -Path $installerTarget | Out-Null

@@ -124,3 +124,13 @@ If SteamCMD is missing, WRSM installs it automatically the first time it needs t
 If WindrosePlus is missing or not configured on the selected server, WRSM still opens, but WindrosePlus-backed features show as unavailable until that dependency is ready.
 
 Back up your server before major updates, mod changes, or world setting changes.
+
+## License and credit
+
+WRSM is open source under the [Apache License 2.0](LICENSE). You may use, change, and share it, also commercially.
+
+If you share WRSM or something built from it, you must credit this project: keep the [NOTICE](NOTICE) file and the copyright notices, include the license, and say which files you changed. For example:
+
+> Based on [WRSM, the Windrose Server Manager](https://github.com/El-Gato-Labs/Windrose-Server-Manager-WRSM) by El-Gato-Labs.
+
+The map artwork belongs to its owners and is not covered by this license; see [NOTICE](NOTICE).
