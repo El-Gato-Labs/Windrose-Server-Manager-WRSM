@@ -133,4 +133,4 @@ If you share WRSM or something built from it, you must credit this project: keep
 
 > Based on [WRSM, the Windrose Server Manager](https://github.com/El-Gato-Labs/Windrose-Server-Manager-WRSM) by El-Gato-Labs.
 
-The map artwork belongs to its owners and is not covered by this license; see [NOTICE](NOTICE).
+The map, ship, and resource icons were created for WRSM.
